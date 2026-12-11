@@ -38,7 +38,7 @@ describe.each(DRIVERS)("migration 002 on $name", ({ name, load, skip }) => {
     const cols = db.all(`PRAGMA table_info(usageHistory)`).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(["clientIp", "clientFwd", "clientHash", "clientUa", "clientInfo"]));
     const idx = db.all(`SELECT name FROM sqlite_master WHERE type='index'`).map((r) => r.name);
-    expect(idx).toEqual(expect.arrayContaining(["idx_uh_apikey_ts", "idx_uh_client_hash", "idx_uh_client_ip"]));
+    expect(idx).toEqual(expect.arrayContaining(["idx_uh_key_ts", "idx_uh_client_hash", "idx_uh_client_ip"]));
     expect(db.get(`SELECT apiKey, clientIp FROM usageHistory`)).toMatchObject({ apiKey: "sk-x", clientIp: null });
     db.close?.();
   });

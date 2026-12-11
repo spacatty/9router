@@ -53,7 +53,7 @@ describe("migration 002 (usage client identity)", () => {
     const cols = db.all(`PRAGMA table_info(usageHistory)`).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(["clientIp", "clientFwd", "clientHash", "clientUa", "clientInfo"]));
     const idx = db.all(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usageHistory'`).map((r) => r.name);
-    expect(idx).toEqual(expect.arrayContaining(["idx_uh_apikey_ts", "idx_uh_client_hash", "idx_uh_client_ip"]));
+    expect(idx).toEqual(expect.arrayContaining(["idx_uh_key_ts", "idx_uh_client_hash", "idx_uh_client_ip"]));
     expect(db.get(`SELECT apiKey FROM usageHistory`).apiKey).toBe("sk-old");
     expect(parseInt(db.get(`SELECT value FROM _meta WHERE key='schemaVersion'`).value, 10)).toBeGreaterThanOrEqual(2);
   });

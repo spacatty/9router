@@ -12,7 +12,7 @@ export const CLIENT_IDENTITY_COLUMNS = {
 };
 
 export const CLIENT_IDENTITY_INDEXES = [
-  "CREATE INDEX IF NOT EXISTS idx_uh_apikey_ts ON usageHistory(apiKey, timestamp)",
+  "CREATE INDEX IF NOT EXISTS idx_uh_key_ts ON usageHistory(apiKey, timestamp)",
   "CREATE INDEX IF NOT EXISTS idx_uh_client_hash ON usageHistory(clientHash)",
   "CREATE INDEX IF NOT EXISTS idx_uh_client_ip ON usageHistory(clientIp)",
 ];
