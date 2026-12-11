@@ -2,7 +2,7 @@
  * Kiro (AWS CodeWhisperer) usage handler
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { resolveDefaultProfileArn } from "../../config/kiroConstants.js";
 import { U, parseResetTime } from "./shared.js";
 import { buildKiroIdentityHeaders } from "../../shared/kiroIdentity.js";

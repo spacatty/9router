@@ -16,7 +16,7 @@
  * vendor starts populating it.
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { fetchWithTimeout, parseResetTime, toFiniteNumber } from "./shared.js";
 
 const BALANCE_URL = "https://api.deeprelay.ai/v1/billing/balance";

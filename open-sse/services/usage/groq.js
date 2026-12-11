@@ -12,7 +12,7 @@
  * Docs: https://console.groq.com/docs/rate-limits
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { U } from "./shared.js";
 
 const MODELS_URL = U("groq").url;

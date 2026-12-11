@@ -22,7 +22,7 @@
  * or prepaidBalance; richer credit fields are parsed opportunistically if present.
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { U, parseResetTime, toFiniteNumber } from "./shared.js";
 import {
   GROK_CLI_CLIENT_IDENTIFIER,

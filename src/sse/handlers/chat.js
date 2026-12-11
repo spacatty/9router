@@ -29,6 +29,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { buildClientIdentity } from "@/lib/clientIdentity.js";
 
 /**
  * Handle chat completion request
@@ -52,6 +53,10 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       headers: Object.fromEntries(request.headers.entries())
     };
+  }
+  // Who sent this (IP / client fingerprint) — recorded with the usage row. Fail-open.
+  if (clientRawRequest && !clientRawRequest.client) {
+    try { clientRawRequest.client = buildClientIdentity(request, body); } catch { /* telemetry only */ }
   }
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.

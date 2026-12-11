@@ -37,7 +37,7 @@
  * and only narrow to Number after the ratio is already a small float.
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { parseResetTime, toFiniteNumber } from "./shared.js";
 
 const API_BASE = "https://amr-api.open-design.ai/api/v1";

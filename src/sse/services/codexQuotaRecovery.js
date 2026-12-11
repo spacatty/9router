@@ -14,6 +14,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { isModelLockActive, buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
 import { getCodexUsage } from "open-sse/services/usage.js";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
+import { withUsageFetchLog } from "@/lib/usageFetchLog";
 import * as log from "../utils/logger.js";
 
 // A genuinely limited account keeps failing requests, so cap the probes at one
@@ -45,7 +46,7 @@ async function probeConnection(conn) {
     }
     if (!connection.accessToken) return false;
 
-    const usage = await getCodexUsage(connection.accessToken, proxyOptions);
+    const usage = await withUsageFetchLog(connection, "codex-lock-recovery", () => getCodexUsage(connection.accessToken, proxyOptions));
     // A non-OK usage response carries a message, not limitReached. Treat any
     // answer other than an explicit "not limited" as a reason to keep the lock.
     if (usage?.limitReached !== false) return false;

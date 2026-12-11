@@ -3,7 +3,7 @@
  * Auth: Bearer <apiKey>
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { toFiniteNumber } from "./shared.js";
 
 const BALANCE_URL = "https://api.deepseek.com/user/balance";

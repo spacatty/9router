@@ -9,6 +9,7 @@
 
 import { createHash } from "node:crypto";
 import { getLeaseToken, isLeaseConnection } from "./minimaxCodeLease.js";
+import { loggedGlobalFetch } from "./usage/usageLog.js";
 
 const SIGN_SECRET = "I*7Cf%WZ#S&%1RlZJ&C2";
 
@@ -70,7 +71,7 @@ function checked(env, what) {
 
 async function accountCall(site, path, opts, what) {
   const { url, init } = signedAccountRequest(site, path, opts);
-  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(15000) });
+  const res = await loggedGlobalFetch(url, { ...init, signal: AbortSignal.timeout(15000) });
   if (res.status === 401 || res.status === 403) throw new AccountRefused(`${what}: the sign-in was refused (HTTP ${res.status})`);
   if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`);
   let env;
@@ -144,7 +145,7 @@ export async function getMiniMaxCodeMembership(site, access, userID) {
 
 /** Read the M Plan's rate windows from coding_plan/remains (plain Bearer). */
 export async function getMiniMaxPlanWindows(site, access, group) {
-  const res = await fetch(`${site.platform}/v1/api/openplatform/coding_plan/remains`, {
+  const res = await loggedGlobalFetch(`${site.platform}/v1/api/openplatform/coding_plan/remains`, {
     headers: { Accept: "application/json", Authorization: `Bearer ${access}`, ...(group ? { "X-Group-Id": group } : {}) },
     signal: AbortSignal.timeout(15000),
   });

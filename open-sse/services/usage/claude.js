@@ -5,6 +5,7 @@
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { ANTHROPIC_API_VERSION, CLAUDE_CLI_VERSION } from "../../providers/shared.js";
 import { U, parseResetTime } from "./shared.js";
+import { usageFetch, logUsageEvent } from "./usageLog.js";
 
 // Claude API config (urls from registry, apiVersion is header logic kept here)
 const CLAUDE_CONFIG = {
@@ -26,50 +27,111 @@ const oauthCooldown = new Map();
 // Dedup + short TTL cache per access token. Many tabs / many accounts / auto-refresh
 // all funnel through here; without this each call hits Anthropic and triggers 429.
 const USAGE_CACHE_TTL_MS = 300000;
-const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
+const FAILURE_CACHE_TTL_MS = 60000;
+const usageCache = new Map(); // token -> { promise } | { result, fetchedAt, expiresAt, failed? }
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   const force = options?.force === true;
 
-  // Serve in-flight or fresh cached result (skip on manual force)
-  if (!force && accessToken) {
-    const hit = usageCache.get(accessToken);
-    if (hit?.promise) return hit.promise;
-    if (hit && hit.expiresAt > Date.now()) return hit.result;
+  if (!accessToken) {
+    logUsageEvent({ step: "precheck", message: "No access token on this connection; no request made." });
+    return { message: "Claude connected. Unable to fetch usage: no access token stored for this connection." };
   }
 
-  const stale = (!force && accessToken && usageCache.get(accessToken)?.result) || null;
+  // Serve in-flight or fresh cached result (skip on manual force)
+  if (!force) {
+    const hit = usageCache.get(accessToken);
+    if (hit?.promise) {
+      logUsageEvent({ step: "cache", message: "Joined an in-flight usage fetch for the same token; no new request made." });
+      return hit.promise;
+    }
+    if (hit && hit.expiresAt > Date.now()) {
+      const ageSec = Math.round((Date.now() - hit.fetchedAt) / 1000);
+      logUsageEvent({
+        step: "cache",
+        message: hit.failed
+          ? `Served cached failure from ${ageSec}s ago; no request made. Refresh to force a new fetch.`
+          : `Served cached usage (fetched ${ageSec}s ago); no request made. Refresh to force a new fetch.`,
+      });
+      return hit.result;
+    }
+  }
+
+  const prev = usageCache.get(accessToken);
+  const stale = (!force && prev?.result && !prev.failed && prev.result) || null;
 
   const promise = (async () => {
     const result = await fetchClaudeUsageRaw(accessToken, proxyOptions);
     // Only cache real quota data, not soft-failure {message: ...} payloads
-    if (accessToken && result?.quotas) {
+    if (result?.quotas) {
       usageCache.set(accessToken, {
         result,
+        fetchedAt: Date.now(),
         expiresAt: Date.now() + USAGE_CACHE_TTL_MS,
       });
       return result;
     }
-    // Soft failure (429/error): prefer the last good read over a transient error
-    if (stale) return stale;
+    // Soft failure (429/error): prefer the last good read over a transient error.
+    // Keep it as a stale entry (expired) so the next call tries again instead of
+    // replaying this in-flight promise forever.
+    if (stale) {
+      logUsageEvent({ step: "cache", message: `Fetch failed (${result?.message || "unknown"}); showing the last successful reading instead.` });
+      usageCache.set(accessToken, { result: stale, fetchedAt: prev?.fetchedAt || Date.now(), expiresAt: 0 });
+      return stale;
+    }
+    // Short negative cache: stops many tabs hammering a failing endpoint while
+    // still retrying within a minute (previously a failure stuck until forced).
+    usageCache.set(accessToken, {
+      result,
+      failed: true,
+      fetchedAt: Date.now(),
+      expiresAt: Date.now() + FAILURE_CACHE_TTL_MS,
+    });
     return result;
   })();
 
-  if (accessToken) usageCache.set(accessToken, { promise });
+  usageCache.set(accessToken, { promise });
   return promise;
 }
 
+// Short readable reason from an upstream error body ({ error: { message } } or text).
+function upstreamReason(bodyText) {
+  if (!bodyText) return "";
+  try {
+    const j = JSON.parse(bodyText);
+    const m = j?.error?.message || j?.error?.type || j?.message || (typeof j?.error === "string" ? j.error : "");
+    if (m) return String(m).slice(0, 200);
+  } catch {}
+  return String(bodyText).replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+async function readErrorBody(response) {
+  try { return await response.text(); } catch { return ""; }
+}
+
+function describeStatus(label, status, reason) {
+  return `${label} HTTP ${status}${reason ? `: ${reason}` : ""}`;
+}
+
 async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
+  let oauthFailure = null;
   try {
     // Skip OAuth usage call while this token is cooling down from a recent 429
     const cooldownUntil = oauthCooldown.get(accessToken);
     if (cooldownUntil && Date.now() < cooldownUntil) {
-      return await getClaudeUsageLegacy(accessToken, proxyOptions);
+      const secs = Math.ceil((cooldownUntil - Date.now()) / 1000);
+      logUsageEvent({
+        step: "oauth-usage",
+        status: 429,
+        message: `Skipped OAuth usage call: cooling down ${secs}s after a 429 from the usage endpoint. Trying legacy endpoints.`,
+      });
+      oauthFailure = `OAuth usage endpoint rate-limited (HTTP 429), retry in ${secs}s`;
+      return await getClaudeUsageLegacy(accessToken, proxyOptions, oauthFailure);
     }
 
     // Primary: OAuth usage endpoint (Claude Code consumer OAuth tokens)
     // cedar_ember=1 adds the "limit reset" grant block (same flag Claude Code sends)
-    const oauthResponse = await proxyAwareFetch(`${CLAUDE_CONFIG.oauthUsageUrl}?cedar_ember=1`, {
+    const oauthResponse = await usageFetch("oauth-usage", `${CLAUDE_CONFIG.oauthUsageUrl}?cedar_ember=1`, {
       method: "GET",
       headers: {
         "Authorization": `Bearer ${accessToken}`,
@@ -80,7 +142,13 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
     }, proxyOptions);
 
     if (oauthResponse.ok) {
-      const data = await oauthResponse.json();
+      let data;
+      try {
+        data = await oauthResponse.json();
+      } catch (parseError) {
+        logUsageEvent({ step: "oauth-usage", status: oauthResponse.status, message: `Response was not valid JSON: ${parseError.message}` });
+        return { message: `Claude connected. Unable to fetch usage: OAuth usage endpoint returned invalid JSON (HTTP ${oauthResponse.status}).` };
+      }
       const quotas = {};
 
       // utilization = % USED (e.g. 87 means 87% used, 13% remaining)
@@ -145,11 +213,15 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
       oauthCooldown.set(accessToken, Date.now() + OAUTH_429_COOLDOWN_MS);
     }
 
+    const reason = upstreamReason(await readErrorBody(oauthResponse));
+    oauthFailure = describeStatus("OAuth usage endpoint", oauthResponse.status, reason);
+
     // Fallback: legacy settings + org usage endpoint
     console.warn(`[Claude Usage] OAuth endpoint returned ${oauthResponse.status}, falling back to legacy`);
-    return await getClaudeUsageLegacy(accessToken, proxyOptions);
+    return await getClaudeUsageLegacy(accessToken, proxyOptions, oauthFailure);
   } catch (error) {
-    return { message: `Claude connected. Unable to fetch usage: ${error.message}` };
+    const prefix = oauthFailure ? `${oauthFailure}; ` : "";
+    return { message: `Claude connected. Unable to fetch usage: ${prefix}${error.message}` };
   }
 }
 
@@ -218,11 +290,14 @@ export async function consumeClaudeResetGrant(accessToken, grantId, proxyOptions
 }
 
 /**
- * Legacy Claude usage for API key / org admin users
+ * Legacy Claude usage for API key / org admin users.
+ * `oauthFailure` describes why the OAuth usage call produced no data, so the
+ * final message names the real cause instead of only the fallback's result.
  */
-async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
+async function getClaudeUsageLegacy(accessToken, proxyOptions = null, oauthFailure = null) {
+  const withCause = (text) => (oauthFailure ? `${text} (${oauthFailure})` : text);
   try {
-    const settingsResponse = await proxyAwareFetch(CLAUDE_CONFIG.settingsUrl, {
+    const settingsResponse = await usageFetch("legacy-settings", CLAUDE_CONFIG.settingsUrl, {
       method: "GET",
       headers: {
         "Authorization": `Bearer ${accessToken}`,
@@ -234,7 +309,8 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
       const settings = await settingsResponse.json();
 
       if (settings.organization_id) {
-        const usageResponse = await proxyAwareFetch(
+        const usageResponse = await usageFetch(
+          "org-usage",
           CLAUDE_CONFIG.usageUrl.replace("{org_id}", settings.organization_id),
           {
             method: "GET",
@@ -254,17 +330,31 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
             quotas: usage,
           };
         }
+
+        const reason = upstreamReason(await readErrorBody(usageResponse));
+        return {
+          plan: settings.plan || "Unknown",
+          organization: settings.organization_name,
+          message: withCause(`Claude connected. Usage details require admin access (${describeStatus("org usage", usageResponse.status, reason)}).`),
+        };
       }
 
+      logUsageEvent({ step: "legacy-settings", message: "Settings response had no organization_id; org usage call skipped." });
       return {
         plan: settings.plan || "Unknown",
         organization: settings.organization_name,
-        message: "Claude connected. Usage details require admin access.",
+        message: withCause("Claude connected. Usage details require admin access (no organization on this token)."),
       };
     }
 
-    return { message: "Claude connected. Usage API requires admin permissions." };
+    const reason = upstreamReason(await readErrorBody(settingsResponse));
+    const legacy = describeStatus("legacy settings", settingsResponse.status, reason);
+    if (oauthFailure) {
+      return { message: `Claude connected. Unable to fetch usage: ${oauthFailure}; ${legacy}.` };
+    }
+    return { message: `Claude connected. Usage API requires admin permissions (${legacy}).` };
   } catch (error) {
-    return { message: `Claude connected. Unable to fetch usage: ${error.message}` };
+    const prefix = oauthFailure ? `${oauthFailure}; ` : "";
+    return { message: `Claude connected. Unable to fetch usage: ${prefix}legacy fallback failed: ${error.message}` };
   }
 }

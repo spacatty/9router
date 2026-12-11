@@ -6,7 +6,7 @@
  * Plan label: POST GetPlanInfo (fail-open).
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { U, parseResetTime, toFiniteNumber } from "./shared.js";
 import { buildCursorHeaders } from "../../utils/cursorChecksum.js";
 

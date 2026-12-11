@@ -3,7 +3,7 @@
  */
 
 import { PROVIDERS } from "../../providers/index.js";
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 
 // usage endpoints: single source from registry transport.usage
 export const U = (id) => PROVIDERS[id]?.usage || {};

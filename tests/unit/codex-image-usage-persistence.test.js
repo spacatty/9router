@@ -93,6 +93,7 @@ describe("Codex image usage persistence", () => {
       connectionId: "connection-a",
       apiKey: "client-key",
       endpoint: "/v1/images/generations",
+      client: expect.objectContaining({ clientHash: expect.stringMatching(/^[0-9a-f]{16}$/) }),
       tokens: {
         prompt_tokens: 321,
         completion_tokens: 654,

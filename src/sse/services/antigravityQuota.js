@@ -6,6 +6,7 @@
 
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { getAntigravityUsage } from "open-sse/services/usage/google.js";
+import { withUsageFetchLog } from "@/lib/usageFetchLog";
 import * as log from "../utils/logger.js";
 
 // In-memory cache: connectionId → { [modelId]: { remainingPercentage, resetAt } }
@@ -246,7 +247,11 @@ async function _doRefresh(connectionId, accessToken, providerSpecificData, now) 
       strictProxy: proxyCfg.strictProxy === true,
     };
 
-    const usage = await getAntigravityUsage(accessToken, providerSpecificData, proxyOptions);
+    const usage = await withUsageFetchLog(
+      { id: connectionId, provider: "antigravity", accessToken, providerSpecificData },
+      "antigravity-quota",
+      () => getAntigravityUsage(accessToken, providerSpecificData, proxyOptions),
+    );
     // 401/403 usage responses can contain an empty quotas object plus message.
     // Preserve known cache instead of replacing it with an upstream error response.
     if (!usage?.quotas || usage.message) return null;

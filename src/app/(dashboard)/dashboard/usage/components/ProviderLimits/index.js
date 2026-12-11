@@ -42,6 +42,8 @@ import {
 import Card from "@/shared/components/Card";
 import { ConfirmModal, EditConnectionModal } from "@/shared/components";
 import AutoPingScheduleModal from "@/app/(dashboard)/dashboard/providers/[id]/AutoPingScheduleModal";
+import UsageFetchLogModal from "./UsageFetchLogModal";
+import FetchFailureHint from "./FetchFailureHint";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 import { USAGE_SUPPORTED_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
@@ -165,6 +167,7 @@ export default function ProviderLimits() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [autoPingConfigs, setAutoPingConfigs] = useState({ claude: {}, codex: {} });
   const [scheduleConnection, setScheduleConnection] = useState(null);
+  const [fetchLogConnection, setFetchLogConnection] = useState(null);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [hasHydratedAutoRefresh, setHasHydratedAutoRefresh] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -1273,6 +1276,16 @@ export default function ProviderLimits() {
                         </Tooltip>
                       );
                     })()}
+                    <Tooltip text="Usage fetch log">
+                      <button
+                        type="button"
+                        onClick={() => setFetchLogConnection(conn)}
+                        aria-label="Open usage fetch log"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
+                      >
+                        <span className="material-symbols-outlined text-[18px]">receipt_long</span>
+                      </button>
+                    </Tooltip>
                     <Tooltip text="Refresh quota">
                       <button
                         type="button"
@@ -1366,9 +1379,18 @@ export default function ProviderLimits() {
                   />
                 ) : null}
                 {quota?.message && !error && !isLoading && (
-                  <p className={rawQuotas.length > 0 ? "mt-2 px-1 text-[10px] leading-relaxed text-text-muted" : "py-5 text-center text-xs text-text-muted"}>
-                    {quota.message}
-                  </p>
+                  <div className={rawQuotas.length > 0 ? "mt-2 px-1 text-[10px] leading-relaxed text-text-muted" : "py-5 text-center text-xs text-text-muted"}>
+                    <p>{quota.message}</p>
+                    <FetchFailureHint
+                      failure={quota.raw?.lastFetchFailure}
+                      onOpen={() => setFetchLogConnection(conn)}
+                    />
+                  </div>
+                )}
+                {error && !isLoading && (
+                  <div className="-mt-3 pb-2 text-center">
+                    <FetchFailureHint failure={null} onOpen={() => setFetchLogConnection(conn)} />
+                  </div>
                 )}
                 {hiddenQuotaRows.length > 0 && (
                   <div className="mt-2 flex min-w-0 items-center gap-1 border-t border-black/5 pt-2 text-[10px] text-text-muted dark:border-white/5">
@@ -1662,6 +1684,14 @@ export default function ProviderLimits() {
           setSelectedConnection(null);
         }}
       />
+
+      {fetchLogConnection && (
+        <UsageFetchLogModal
+          connection={fetchLogConnection}
+          label={getConnectionLabel(fetchLogConnection)}
+          onClose={() => setFetchLogConnection(null)}
+        />
+      )}
 
       {scheduleConnection && (
         <AutoPingScheduleModal

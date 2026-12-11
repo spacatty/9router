@@ -3,7 +3,7 @@
  * Mirrors ~/cc-usage.mjs: whoami → credits + subscriptions.
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { parseResetTime, toFiniteNumber } from "./shared.js";
 import { buildCommandCodeHeaders } from "../../shared/commandCodeHeaders.js";
 

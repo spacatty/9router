@@ -12,6 +12,7 @@ import { handleEmbeddingsCore } from "open-sse/handlers/embeddingsCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
+import { buildClientIdentity } from "@/lib/clientIdentity.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { saveRequestUsage } from "@/lib/usageDb.js";
 
@@ -40,6 +41,7 @@ export async function handleEmbeddings(request) {
   }
 
   const url = new URL(request.url);
+  const client = buildClientIdentity(request, body); // fail-open, null on error
   const modelStr = body.model;
 
   log.request("POST", `${url.pathname} | ${modelStr}`);
@@ -148,6 +150,7 @@ export async function handleEmbeddings(request) {
           connectionId: credentials.connectionId,
           apiKey,
           endpoint: url.pathname,
+          client: client || undefined,
           tokens: usage,
           status: "success",
         }).catch(() => {});

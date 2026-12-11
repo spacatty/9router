@@ -664,7 +664,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
           body: JSON.stringify({ model: "claude-3-haiku-20240307", max_tokens: 1, messages: [{ role: "user", content: "test" }] }),
         }, effectiveProxy);
         const valid = res.status !== 401;
-        return { valid, error: valid ? null : "Invalid API key" };
+        return { valid, error: valid ? null : "Invalid API key", status: res.status };
       }
       case "gemini": {
         const res = await fetchWithConnectionProxy(`https://generativelanguage.googleapis.com/v1/models?key=${connection.apiKey}`, {}, effectiveProxy);
@@ -980,6 +980,50 @@ case "llm7": {
     }
   } catch (err) {
     return { valid: false, error: err.message };
+  }
+}
+
+// Claude OAuth has no probe in OAUTH_TEST_CONFIG (checkExpiry only), so a bare
+// access token with no stored expiry would "pass" without ever reaching Anthropic.
+// The same endpoint the models route uses for sk-ant-oat tokens; fixed host.
+const CLAUDE_OAUTH_LIVE_PROBE = {
+  url: "https://api.anthropic.com/v1/models?limit=1",
+  method: "GET",
+  authHeader: "Authorization",
+  authPrefix: "Bearer ",
+  extraHeaders: { "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20" },
+};
+
+/**
+ * Test credentials that are not (yet) a stored connection — same code path as the
+ * connection-row test button, without reading or writing the DB. For claude OAuth,
+ * where that path never calls upstream, a live probe is added. Upstream hosts are
+ * fixed per provider; nothing here takes a caller-supplied URL.
+ */
+export async function testConnectionCredentials(connection, effectiveProxy = null) {
+  if (connection.authType === "apikey" || connection.authType === "cookie") {
+    return testApiKeyConnection(connection, effectiveProxy);
+  }
+  const base = await testOAuthConnection(connection, effectiveProxy);
+  if (!base.valid || connection.provider !== "claude" || base.refreshed) return base;
+
+  const probe = CLAUDE_OAUTH_LIVE_PROBE;
+  try {
+    const res = await fetchWithConnectionProxy(probe.url, {
+      method: probe.method,
+      headers: { [probe.authHeader]: `${probe.authPrefix}${connection.accessToken}`, ...probe.extraHeaders },
+    }, effectiveProxy);
+    const bodyText = !res.ok ? await res.text().catch(() => "") : "";
+    const classified = classifyOAuthProbeResult(res, probe, bodyText);
+    if (classified.valid) return { valid: true, error: null, refreshed: false, status: res.status };
+    return {
+      valid: false,
+      error: parseProviderErrorMessage(bodyText, classified.error),
+      refreshed: false,
+      status: res.status,
+    };
+  } catch (err) {
+    return { valid: false, error: err.message, refreshed: false };
   }
 }
 

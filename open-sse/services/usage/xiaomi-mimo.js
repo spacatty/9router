@@ -9,7 +9,7 @@
  * available we surface a graceful message instead of failing.
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { getMimoAccountUsage } from "../../shared/mimoAccount.js";
 
 const USAGE_URL = "https://aistudio.xiaomimimo.com/open-apis/v1/user/usage";

@@ -11,7 +11,7 @@
  */
 
 import { buildClineHeaders } from "../../shared/clineAuth.js";
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { U, parseResetTime, toFiniteNumber } from "./shared.js";
 
 const WINDOW_LABELS = {

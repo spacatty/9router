@@ -3,7 +3,9 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
+
+import { USAGE_FETCH_LOG_COLUMNS, USAGE_FETCH_LOG_INDEXES } from "./migrations/003-usage-fetch-log.js";
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -125,12 +127,21 @@ export const TABLES = {
       status: "TEXT",
       tokens: "TEXT",
       meta: "TEXT",
+      // Client identity (migration 002). See migrations/002-usage-client-identity.js.
+      clientIp: "TEXT",
+      clientFwd: "TEXT",
+      clientHash: "TEXT",
+      clientUa: "TEXT",
+      clientInfo: "TEXT",
     },
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC)",
       "CREATE INDEX IF NOT EXISTS idx_uh_provider ON usageHistory(provider)",
       "CREATE INDEX IF NOT EXISTS idx_uh_model ON usageHistory(model)",
       "CREATE INDEX IF NOT EXISTS idx_uh_conn ON usageHistory(connectionId)",
+      "CREATE INDEX IF NOT EXISTS idx_uh_apikey_ts ON usageHistory(apiKey, timestamp)",
+      "CREATE INDEX IF NOT EXISTS idx_uh_client_hash ON usageHistory(clientHash)",
+      "CREATE INDEX IF NOT EXISTS idx_uh_client_ip ON usageHistory(clientIp)",
     ],
   },
   usageDaily: {
@@ -155,6 +166,11 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_rd_model ON requestDetails(model)",
       "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)",
     ],
+  },
+  // Provider quota/usage fetch log (migration 003). See migrations/003-usage-fetch-log.js.
+  usageFetchLog: {
+    columns: USAGE_FETCH_LOG_COLUMNS,
+    indexes: USAGE_FETCH_LOG_INDEXES,
   },
 };
 

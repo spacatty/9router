@@ -61,11 +61,29 @@ describe("custom-server peer header sanitizing", () => {
   });
 
   it("marks via-proxy and adopts the forwarded IP for a loopback proxy hop", async () => {
-    const headers = await get({ "x-forwarded-for": "203.0.113.9, 10.0.0.1" });
+    const headers = await get({ "x-forwarded-for": "203.0.113.9" });
 
     expect(headers["x-9r-via-proxy"]).toBe("1");
     expect(headers["x-9r-real-ip"]).toBe("203.0.113.9");
+    expect(headers["x-9r-ip-source"]).toBe("x-forwarded-for");
     expect(headers["x-forwarded-for"]).toBeUndefined();
+  });
+
+  // XFF is walked right-to-left: the nearest untrusted hop is the client. A client-prepended
+  // entry ("203.0.113.9" here, added before an untrusted hop) can no longer pick the IP.
+  it("ignores client-prepended XFF entries behind an untrusted hop", async () => {
+    const headers = await get({ "x-forwarded-for": "203.0.113.9, 10.0.0.1" });
+
+    expect(headers["x-9r-real-ip"]).toBe("10.0.0.1");
+    expect(JSON.parse(decodeURIComponent(headers["x-9r-fwd-chain"]))).toEqual({ xff: "203.0.113.9, 10.0.0.1" });
+  });
+
+  it("drops client-supplied identity stamps", async () => {
+    const headers = await get({ "x-9r-ip-source": "forged", "x-9r-fwd-chain": "forged", "x-9r-peer-ip": "1.2.3.4" });
+
+    expect(headers["x-9r-ip-source"]).toBe("socket");
+    expect(headers["x-9r-fwd-chain"]).toBeUndefined();
+    expect(headers["x-9r-peer-ip"]).toMatch(/^127.0.0.1$/);
   });
 
   // chat.js snapshots every client header into the request detail. Anything that grants

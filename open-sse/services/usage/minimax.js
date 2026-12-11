@@ -2,7 +2,7 @@
  * MiniMax usage handler
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { loggedProxyAwareFetch as proxyAwareFetch } from "./usageLog.js";
 import { U, parseResetTime } from "./shared.js";
 
 // MiniMax usage endpoints (try in order, fallback on transient errors)

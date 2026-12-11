@@ -3,12 +3,32 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
 
-function maskApiKey(key) {
+export function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
   const trimmed = key.trim();
   if (trimmed.length <= 12) return trimmed.charAt(0) + "***";
   // Keep the tail: keys sharing a machine-id prefix (team keys) must not collide.
   return trimmed.slice(0, 8) + "***" + trimmed.slice(-4);
+}
+
+// Map a buildClientIdentity() result (src/lib/clientIdentity.js) onto usageHistory columns.
+// Only the allow-listed identity fields are persisted; never raw headers.
+function clientColumns(client) {
+  const empty = { clientIp: null, clientFwd: null, clientHash: null, clientUa: null, clientInfo: null };
+  if (!client || typeof client !== "object") return empty;
+  try {
+    const info = { ...(client.info || {}) };
+    if (client.ipSource) info.ipSource = client.ipSource;
+    return {
+      clientIp: typeof client.ip === "string" ? client.ip.slice(0, 64) : null,
+      clientFwd: client.fwdChain ? stringifyJson(client.fwdChain) : null,
+      clientHash: typeof client.clientHash === "string" ? client.clientHash.slice(0, 32) : null,
+      clientUa: typeof client.userAgent === "string" ? client.userAgent.slice(0, 512) : null,
+      clientInfo: Object.keys(info).length ? stringifyJson(info) : null,
+    };
+  } catch {
+    return empty;
+  }
 }
 
 const PENDING_TIMEOUT_MS = 60 * 1000;
@@ -252,12 +272,13 @@ export async function saveRequestUsage(entry) {
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
 
     let inserted = false;
+    const client = clientColumns(entry.client);
 
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
     db.transaction(() => {
       const existing = db.get(
-        `SELECT id, endpoint FROM usageHistory
+        `SELECT id, endpoint, clientHash FROM usageHistory
          WHERE timestamp = ?
            AND COALESCE(provider, '') = COALESCE(?, '')
            AND COALESCE(model, '') = COALESCE(?, '')
@@ -277,16 +298,23 @@ export async function saveRequestUsage(entry) {
         if (!existing.endpoint && entry.endpoint) {
           db.run(`UPDATE usageHistory SET endpoint = ? WHERE id = ?`, [entry.endpoint, existing.id]);
         }
+        if (!existing.clientHash && client.clientHash) {
+          db.run(
+            `UPDATE usageHistory SET clientIp = ?, clientFwd = ?, clientHash = ?, clientUa = ?, clientInfo = ? WHERE id = ?`,
+            [client.clientIp, client.clientFwd, client.clientHash, client.clientUa, client.clientInfo, existing.id]
+          );
+        }
         return;
       }
 
       db.run(
-        `INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, clientIp, clientFwd, clientHash, clientUa, clientInfo) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           entry.timestamp, entry.provider || null, entry.model || null,
           entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
           stringifyJson(tokens), stringifyJson({}),
+          client.clientIp, client.clientFwd, client.clientHash, client.clientUa, client.clientInfo,
         ]
       );
 

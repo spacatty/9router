@@ -8,6 +8,8 @@ import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
+import { withUsageFetchLog, logUsageEvent, getLastUsageFailure, installUsageFetchLogSink } from "@/lib/usageFetchLog";
+import { getLastUsageFetchFailure } from "@/lib/db/repos/usageFetchLogRepo.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -169,35 +171,60 @@ export async function GET(request, { params }) {
       strictProxy: false,
     };
 
-    // Refresh credentials only for OAuth connections (apikey has no token refresh)
-    if (isOAuth) {
-      try {
-        const result = await refreshAndUpdateCredentials(connection, false, proxyOptions);
-        connection = result.connection;
-      } catch (refreshError) {
-        console.error("[Usage API] Credential refresh failed:", refreshError);
-        return Response.json({
-          error: `Credential refresh failed: ${refreshError.message}`
-        }, { status: 401 });
+    // Every upstream call below is recorded in the usage-fetch log (redacted),
+    // with the final outcome the dashboard shows. Logging is fail-open.
+    installUsageFetchLogSink();
+    const outcome = await withUsageFetchLog(connection, force ? "dashboard-refresh" : "dashboard", async () => {
+      // Refresh credentials only for OAuth connections (apikey has no token refresh)
+      if (isOAuth) {
+        try {
+          const result = await refreshAndUpdateCredentials(connection, false, proxyOptions);
+          if (result.refreshed) logUsageEvent({ step: "token-refresh", message: "Access token refreshed before fetching usage." });
+          connection = result.connection;
+        } catch (refreshError) {
+          console.error("[Usage API] Credential refresh failed:", refreshError);
+          logUsageEvent({ step: "token-refresh", message: `Credential refresh failed; usage not fetched: ${refreshError.message}` });
+          return { status: 401, body: { error: `Credential refresh failed: ${refreshError.message}` } };
+        }
       }
-    }
 
-    // Fetch usage from provider API
-    let usage = await getUsageForProvider(connection, proxyOptions, { force });
+      // Fetch usage from provider API
+      let usage = await getUsageForProvider(connection, proxyOptions, { force });
 
-    // If provider returned an auth-expired message instead of throwing,
-    // force-refresh token and retry once (OAuth only)
-    if (isOAuth && isAuthExpiredMessage(usage) && connection.refreshToken) {
-      try {
-        const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
-        connection = retryResult.connection;
-        usage = await getUsageForProvider(connection, proxyOptions, { force });
-      } catch (retryError) {
-        console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
+      // If provider returned an auth-expired message instead of throwing,
+      // force-refresh token and retry once (OAuth only)
+      if (isOAuth && isAuthExpiredMessage(usage)) {
+        if (connection.refreshToken) {
+          try {
+            const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
+            logUsageEvent({ step: "token-refresh", message: "Usage looked auth-expired; forced a token refresh and retried." });
+            connection = retryResult.connection;
+            usage = await getUsageForProvider(connection, proxyOptions, { force });
+          } catch (retryError) {
+            console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
+            logUsageEvent({ step: "token-refresh", message: `Forced token refresh failed: ${retryError.message}` });
+          }
+        } else {
+          logUsageEvent({ step: "token-refresh", message: "Usage looked auth-expired but this connection has no refresh token, so no refresh was attempted." });
+        }
       }
-    }
 
-    return Response.json(usage);
+      // Attach the last failed upstream call so the card can show status/time.
+      // A cached result made no call this time, so fall back to the stored log.
+      if (usage && typeof usage === "object" && usage.message && !Array.isArray(usage)) {
+        let lastFailure = getLastUsageFailure();
+        if (!lastFailure) {
+          try {
+            const stored = await getLastUsageFetchFailure(connection.id);
+            if (stored) lastFailure = { at: stored.timestamp, step: stored.step, status: stored.status, error: stored.error };
+          } catch { /* fail-open */ }
+        }
+        if (lastFailure) usage = { ...usage, lastFetchFailure: lastFailure };
+      }
+      return { status: 200, body: usage };
+    }, { pick: (r) => ({ result: r?.body, status: r?.status }) });
+
+    return Response.json(outcome.body, outcome.status === 200 ? undefined : { status: outcome.status });
   } catch (error) {
     const provider = connection?.provider ?? "unknown";
     console.warn(`[Usage] ${provider}: ${error.message}`);

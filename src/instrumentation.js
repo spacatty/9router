@@ -13,6 +13,10 @@ export async function register() {
     const { installCustomCapsSource } = await import("open-sse/providers/customCapsOverride.js");
     await installCustomCapsSource();
 
+    // Server-only: persist provider usage-fetch log entries recorded by open-sse.
+    const { installUsageFetchLogSink } = await import("@/lib/usageFetchLog.js");
+    installUsageFetchLogSink();
+
     const { startModelCatalogSync } = await import("@/lib/modelCatalog/sync.js");
     startModelCatalogSync();
   }
