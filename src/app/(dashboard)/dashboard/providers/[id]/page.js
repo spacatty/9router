@@ -24,6 +24,7 @@ import AddCustomModelModal from "./AddCustomModelModal";
 import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import BulkImportAnthropicModal from "./BulkImportAnthropicModal";
+import ExportCredentialModal from "./ExportCredentialModal";
 import CustomConfigCard from "./CustomConfigCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
@@ -68,6 +69,7 @@ export default function ProviderDetailPage() {
   const [showBulkImportCodex, setShowBulkImportCodex] = useState(false);
   const [showBulkImportGrokCli, setShowBulkImportGrokCli] = useState(false);
   const [showBulkImportAnthropic, setShowBulkImportAnthropic] = useState(false);
+  const [exportConnection, setExportConnection] = useState(null);
   const supportsAnthropicBulkImport = providerId === "claude" || providerId === "anthropic";
   const [showEditModal, setShowEditModal] = useState(false);
   const [showEditNodeModal, setShowEditNodeModal] = useState(false);
@@ -1130,6 +1132,7 @@ export default function ProviderDetailPage() {
                   setShowEditModal(true);
                 }}
                 onDelete={() => handleDelete(conn.id)}
+                onExport={() => setExportConnection(conn)}
                 oneByOneStatus={oneByOneResults[conn.id] || null}
               />
             </div>
@@ -2041,6 +2044,12 @@ export default function ProviderDetailPage() {
           onSuccess={fetchConnections}
         />
       )}
+
+      <ExportCredentialModal
+        isOpen={Boolean(exportConnection)}
+        connection={exportConnection}
+        onClose={() => setExportConnection(null)}
+      />
 
       {supportsAnthropicBulkImport && (
         <BulkImportAnthropicModal
