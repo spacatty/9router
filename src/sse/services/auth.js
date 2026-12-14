@@ -352,13 +352,27 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
  * @param {object} currentConnection - credentials object (has _connection) or raw connection
  * @param {string|null} model - model that succeeded
  */
+const SUCCESS_STAMP_INTERVAL_MS = 60 * 1000;
+const lastSuccessWrite = new Map();
+
 export async function clearAccountError(connectionId, currentConnection, model = null) {
   if (!connectionId || connectionId === "noauth") return;
   const conn = currentConnection._connection || currentConnection;
   const now = Date.now();
   const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
 
-  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
+  // Record that this credential just worked (dashboard key health). Throttled per connection
+  // so a busy key does not add a DB write to every request.
+  const successStamp = {};
+  if (now - (lastSuccessWrite.get(connectionId) || 0) >= SUCCESS_STAMP_INTERVAL_MS) {
+    lastSuccessWrite.set(connectionId, now);
+    successStamp.lastSuccessAt = new Date(now).toISOString();
+  }
+  const stampOnly = async () => {
+    if (successStamp.lastSuccessAt) await updateProviderConnection(connectionId, successStamp).catch(() => {});
+  };
+
+  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return stampOnly();
 
   // Keys to clear: current model's lock + all expired locks
   const keysToClear = allLockKeys.filter(k => {
@@ -368,7 +382,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
     return expiry && new Date(expiry).getTime() <= now;   // expired
   });
 
-  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
+  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return stampOnly();
 
   // Check if any active locks remain after clearing
   const remainingActiveLocks = allLockKeys.filter(k => {
@@ -377,7 +391,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
     return expiry && new Date(expiry).getTime() > now;
   });
 
-  const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
+  const clearObj = { ...successStamp, ...Object.fromEntries(keysToClear.map(k => [k, null])) };
 
   // Only reset error state if no active locks remain
   if (remainingActiveLocks.length === 0) {

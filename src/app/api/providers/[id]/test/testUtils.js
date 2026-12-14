@@ -1092,7 +1092,8 @@ export async function testSingleConnection(id) {
   if (connection.authType === "apikey" || connection.authType === "cookie") {
     result = await testApiKeyConnection(connection, effectiveProxy);
   } else {
-    result = await testOAuthConnection(connection, effectiveProxy);
+    // Includes the live upstream probe for providers whose OAuth test is otherwise expiry-only.
+    result = await testConnectionCredentials(connection, effectiveProxy);
   }
 
   const latencyMs = Date.now() - start;
@@ -1103,6 +1104,8 @@ export async function testSingleConnection(id) {
   const softWarning = result.valid && (result.warning || result.error);
   const updateData = {
     testStatus: result.valid ? "active" : "error",
+    lastTested: new Date().toISOString(),
+    errorCode: result.valid ? null : (Number(result.status) || null),
     lastError: result.valid ? (softWarning || null) : result.error,
     lastErrorAt: result.valid
       ? softWarning

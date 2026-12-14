@@ -5,7 +5,9 @@ export function usesAwsCredentialForm(provider) {
 }
 
 export function toProviderConnectionResponse(connection) {
-  const { apiKey, accessToken, refreshToken, idToken, ...safe } = connection;
+  const { apiKey, accessToken, refreshToken, idToken, ...rest } = connection;
+  // Presence only: lets the dashboard tell "expired but renewable" from "expired for good".
+  const safe = { ...rest, hasRefreshToken: Boolean(refreshToken) };
 
   if (!connection.providerSpecificData) {
     return safe;

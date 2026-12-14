@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
@@ -25,6 +25,12 @@ import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import BulkImportAnthropicModal from "./BulkImportAnthropicModal";
 import ExportCredentialModal from "./ExportCredentialModal";
+import { KeyHealthSummary } from "./KeyHealth";
+import { getKeyHealth, countKeyStates, KEY_STATE, KEY_STATE_ORDER, ATTENTION_STATES } from "@/shared/utils/keyHealth";
+
+const HEALTH_TICK_MS = 30 * 1000;
+const RECHECK_DELAY_MS = 400;
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 import CustomConfigCard from "./CustomConfigCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
@@ -70,6 +76,10 @@ export default function ProviderDetailPage() {
   const [showBulkImportGrokCli, setShowBulkImportGrokCli] = useState(false);
   const [showBulkImportAnthropic, setShowBulkImportAnthropic] = useState(false);
   const [exportConnection, setExportConnection] = useState(null);
+  const [healthFilter, setHealthFilter] = useState(null);
+  const [healthNow, setHealthNow] = useState(() => Date.now());
+  const [recheckingIds, setRecheckingIds] = useState([]);
+  const [recheckProgress, setRecheckProgress] = useState("");
   const supportsAnthropicBulkImport = providerId === "claude" || providerId === "anthropic";
   const [showEditModal, setShowEditModal] = useState(false);
   const [showEditNodeModal, setShowEditNodeModal] = useState(false);
@@ -847,6 +857,63 @@ export default function ProviderDetailPage() {
     });
   };
 
+  // Key health is time-dependent (cooldowns, "x min ago"), so re-derive it on a slow tick.
+  useEffect(() => {
+    const timer = setInterval(() => setHealthNow(Date.now()), HEALTH_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  const healthById = useMemo(
+    () => Object.fromEntries(connections.map((conn) => [conn.id, getKeyHealth(conn, healthNow)])),
+    [connections, healthNow]
+  );
+  const healthCounts = useMemo(() => countKeyStates(Object.values(healthById)), [healthById]);
+
+  // One live provider call per key, sequential so a batch cannot trip provider rate limits.
+  const handleRecheck = async (ids) => {
+    if (recheckingIds.length > 0 || ids.length === 0) return;
+    setRecheckingIds(ids);
+    try {
+      for (let i = 0; i < ids.length; i += 1) {
+        setRecheckProgress(`${i + 1}/${ids.length}`);
+        try {
+          await fetch(`/api/providers/${ids[i]}/test`, { method: "POST" });
+        } catch (error) {
+          console.log("Error rechecking connection:", error);
+        }
+        if (i < ids.length - 1) await pause(RECHECK_DELAY_MS);
+      }
+      await fetchConnections();
+      setHealthNow(Date.now());
+    } finally {
+      setRecheckingIds([]);
+      setRecheckProgress("");
+    }
+  };
+
+  const handleRemoveRevoked = () => {
+    const ids = connections.filter((conn) => healthById[conn.id]?.state === KEY_STATE.REVOKED).map((conn) => conn.id);
+    if (ids.length === 0) return;
+    setConfirmState({
+      title: `Remove ${ids.length} revoked connection${ids.length > 1 ? "s" : ""}`,
+      message: `Delete ${ids.length} connection${ids.length > 1 ? "s" : ""} the provider rejected? This cannot be undone. Recheck first if you are unsure.`,
+      onConfirm: async () => {
+        setConfirmState(null);
+        const deleted = [];
+        for (const id of ids) {
+          try {
+            const res = await fetch(`/api/providers/${id}`, { method: "DELETE" });
+            if (res.ok) deleted.push(id);
+          } catch (error) {
+            console.log("Error deleting connection:", error);
+          }
+        }
+        setConnections((prev) => prev.filter((c) => !deleted.includes(c.id)));
+        if (deleted.length < ids.length) alert(`Removed ${deleted.length} connection(s), ${ids.length - deleted.length} failed.`);
+      }
+    });
+  };
+
   const handleBulkDelete = () => {
     const count = selectedConnectionIds.length;
     if (count === 0) return;
@@ -1078,11 +1145,40 @@ export default function ProviderDetailPage() {
 
   const isSelected = (connectionId) => selectedConnectionIds.includes(connectionId);
 
+  // Broken keys first; index stays the position in the priority order so move up/down still work.
+  const orderedConnections = connections
+    .map((conn, index) => ({ conn, index, health: healthById[conn.id] }))
+    .filter((item) => !healthFilter || item.health?.state === healthFilter)
+    .sort((a, b) => (KEY_STATE_ORDER.indexOf(a.health?.state) - KEY_STATE_ORDER.indexOf(b.health?.state)) || (a.index - b.index));
+  const attentionCount = orderedConnections.filter((item) => ATTENTION_STATES.has(item.health?.state)).length;
+
   const connectionsList = (
+    <>
+    {connections.length > 0 && (
+      <KeyHealthSummary
+        counts={healthCounts}
+        activeFilter={healthFilter}
+        onFilter={setHealthFilter}
+        onRecheckAll={() => handleRecheck(connections.filter((c) => c.isActive !== false).map((c) => c.id))}
+        onRemoveRevoked={handleRemoveRevoked}
+        rechecking={recheckingIds.length > 0}
+        recheckProgress={recheckProgress}
+      />
+    )}
     <div className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
-      {connections
-        .map((conn, index) => (
-          <div key={conn.id} className="flex min-w-0 items-stretch">
+      {orderedConnections.length === 0 && healthFilter && (
+        <p className="py-4 text-center text-xs text-text-muted">No connections in this state.</p>
+      )}
+      {orderedConnections
+        .map(({ conn, index, health }, position) => (
+          <div key={conn.id} className="flex min-w-0 flex-col">
+            {!healthFilter && attentionCount > 0 && position === 0 && (
+              <p className="px-2 pb-1 pt-2 text-[10px] font-bold uppercase tracking-wider text-text-muted">Needs attention · {attentionCount}</p>
+            )}
+            {!healthFilter && attentionCount > 0 && position === attentionCount && (
+              <p className="px-2 pb-1 pt-3 text-[10px] font-bold uppercase tracking-wider text-text-muted">Other · {orderedConnections.length - attentionCount}</p>
+            )}
+          <div className="flex min-w-0 items-stretch">
             <div className="flex shrink-0 items-start pl-1 pt-3 sm:items-center sm:pl-2 sm:pt-0">
               <input
                 type="checkbox"
@@ -1133,12 +1229,17 @@ export default function ProviderDetailPage() {
                 }}
                 onDelete={() => handleDelete(conn.id)}
                 onExport={() => setExportConnection(conn)}
+                health={health}
+                onRecheck={() => handleRecheck([conn.id])}
+                rechecking={recheckingIds.includes(conn.id)}
                 oneByOneStatus={oneByOneResults[conn.id] || null}
               />
             </div>
           </div>
+          </div>
         ))}
     </div>
+    </>
   );
 
   const activePools = proxyPools.filter((p) => p.isActive === true);
