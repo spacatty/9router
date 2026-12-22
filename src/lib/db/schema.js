@@ -119,6 +119,16 @@ export const TABLES = {
     primaryKey: "PRIMARY KEY (scope, key)",
     indexes: ["CREATE INDEX IF NOT EXISTS idx_kv_scope ON kv(scope)"],
   },
+  thinkingCache: {
+    columns: {
+      key: "TEXT PRIMARY KEY",
+      kind: "TEXT NOT NULL",
+      expiresAt: "INTEGER NOT NULL",
+      sizeBytes: "INTEGER NOT NULL",
+      payload: "TEXT NOT NULL",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_thinking_expiry ON thinkingCache(expiresAt, sizeBytes)"],
+  },
   usageHistory: {
     columns: {
       id: "INTEGER PRIMARY KEY AUTOINCREMENT",

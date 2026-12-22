@@ -5,7 +5,8 @@
  *     { data: { total_credits, total_usage } }        (balance = credits - usage)
  *   GET https://openrouter.ai/api/v1/key
  *     { data: { limit, limit_remaining, limit_reset, usage, is_free_tier,
- *               effective_budget: { spend_usd, resets_at } } }
+ *               effective_budget: { spend_usd, resets_at },
+ *               free_model_daily_requests: { used, limit } } }
  *
  * /credits is account-wide and may answer 403 for non-admin inference keys;
  * /key always works with any key and still gives spend/cap data.
@@ -28,6 +29,15 @@ function errorSnippet(text) {
 
 async function readJson(response) {
   try { return await response.json(); } catch { return null; }
+}
+
+/**
+ * Next UTC midnight (daily reset for free-model request counts).
+ */
+function nextUtcMidnight() {
+  const now = new Date();
+  const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  return tomorrow.toISOString();
 }
 
 export async function getOpenRouterUsage(apiKey = null, proxyOptions = null) {
@@ -127,6 +137,21 @@ export async function getOpenRouterUsage(apiKey = null, proxyOptions = null) {
       resetAt: null,
       unlimited: true,
       unit: "USD",
+    };
+  }
+
+  // Free-model daily request counter (free and paid keys; resets each UTC day).
+  const freeRequests = keyData.free_model_daily_requests;
+  if (freeRequests && typeof freeRequests === "object") {
+    const frLimit = toFiniteNumber(freeRequests.limit, 0);
+    const frUsed = Math.max(0, toFiniteNumber(freeRequests.used, 0));
+    quotas["Free requests"] = {
+      used: frUsed,
+      total: frLimit > 0 ? frLimit : 0,
+      remainingPercentage: frLimit > 0 ? Math.max(0, Math.min(100, ((frLimit - frUsed) / frLimit) * 100)) : 100,
+      resetAt: nextUtcMidnight(),
+      unlimited: false,
+      unit: "requests",
     };
   }
 
