@@ -3,6 +3,7 @@ import { FORMATS } from "../formats.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, OPENAI_FINISH } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
 import { toOpenAIUsage } from "../concerns/usage.js";
+import { isClaudePromptCacheInclusive } from "../../utils/usageTracking.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
 
@@ -35,7 +36,9 @@ export function claudeToOpenAIResponse(chunk, state) {
         const inputTokens = typeof startUsage.input_tokens === "number" ? startUsage.input_tokens : 0;
         const cacheReadTokens = typeof startUsage.cache_read_input_tokens === "number" ? startUsage.cache_read_input_tokens : 0;
         const cacheCreationTokens = typeof startUsage.cache_creation_input_tokens === "number" ? startUsage.cache_creation_input_tokens : 0;
-        const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens;
+        const promptTokens = isClaudePromptCacheInclusive(inputTokens, cacheReadTokens, cacheCreationTokens, { model: state.model })
+          ? inputTokens
+          : inputTokens + cacheReadTokens + cacheCreationTokens;
         state.usage = {
           prompt_tokens: promptTokens,
           completion_tokens: 0,
@@ -140,8 +143,9 @@ export function claudeToOpenAIResponse(chunk, state) {
         const cacheReadTokens = typeof chunk.usage.cache_read_input_tokens === "number" ? chunk.usage.cache_read_input_tokens : (prev.cache_read_input_tokens || 0);
         const cacheCreationTokens = typeof chunk.usage.cache_creation_input_tokens === "number" ? chunk.usage.cache_creation_input_tokens : (prev.cache_creation_input_tokens || 0);
 
-        // prompt_tokens = input_tokens + cache_read + cache_creation (all prompt-side tokens)
-        const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens;
+        const promptTokens = isClaudePromptCacheInclusive(inputTokens, cacheReadTokens, cacheCreationTokens, { model: state.model })
+          ? inputTokens
+          : inputTokens + cacheReadTokens + cacheCreationTokens;
 
         state.usage = {
           prompt_tokens: promptTokens,
@@ -174,7 +178,7 @@ export function claudeToOpenAIResponse(chunk, state) {
             output_tokens: state.usage.output_tokens || 0,
             cache_read_input_tokens: state.usage.cache_read_input_tokens,
             cache_creation_input_tokens: state.usage.cache_creation_input_tokens
-          }, "claude");
+          }, "claude", { model: state.model });
         }
 
         results.push(finalChunk);

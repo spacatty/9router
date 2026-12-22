@@ -145,6 +145,45 @@ export function normalizeUsage(usage) {
   return normalized;
 }
 
+// Claude 5.6+ endpoints (and some Anthropic-compatible gateways) report
+// `input_tokens` cache-INCLUSIVELY (total prompt tokens, with
+// `cache_read_input_tokens` as a subset and `cache_creation_input_tokens: 0`).
+// Classic Anthropic reports `input_tokens` cache-EXCLUSIVELY (uncached tail).
+const CACHE_INCLUSIVE_CLAUDE_MODEL_RE = /(?:^|\/)claude-(?:opus|sonnet)-5-6(?:\b|$)/i;
+
+export function isCacheInclusiveClaudeModel(model) {
+  if (typeof model !== "string" || !model) return false;
+  return CACHE_INCLUSIVE_CLAUDE_MODEL_RE.test(model.trim());
+}
+
+/**
+ * Determine whether a Claude-format usage object's `input_tokens` already
+ * includes `cache_read_input_tokens` + `cache_creation_input_tokens`.
+ */
+export function isClaudePromptCacheInclusive(prompt, cached, cacheCreation, { model, requestBody, estimatedInputTokens } = {}) {
+  const cacheTotal = cached + cacheCreation;
+  if (cacheTotal <= 0 || prompt < cacheTotal) return false;
+
+  if (cacheCreation === 0 && cached > 0 && isCacheInclusiveClaudeModel(model)) {
+    return true;
+  }
+
+  // Provider-agnostic check against the request body's estimated token count:
+  // if folding `prompt + cacheTotal` overshoots the request size while `prompt`
+  // alone is closer to it, upstream already reported cache-inclusive input_tokens.
+  const est = Number.isFinite(estimatedInputTokens) && estimatedInputTokens > 0
+    ? estimatedInputTokens
+    : (requestBody ? estimateInputTokens(requestBody) : 0);
+  if (est > 0 && cacheCreation === 0 && cached > 0) {
+    const folded = prompt + cacheTotal;
+    if (folded > est * 1.15 && Math.abs(Math.log(prompt / est)) < Math.abs(Math.log(folded / est))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Canonicalize usage into ONE storage/cost convention so token counts and cost
  * are consistent across providers:
@@ -154,15 +193,18 @@ export function normalizeUsage(usage) {
  *   completion_tokens, reasoning_tokens, total_tokens
  *
  * Discriminator: Claude reports cache_read_input_tokens with a prompt that
- * EXCLUDES cache, so we fold cache into prompt. OpenAI/Gemini report
- * cached_tokens already counted inside prompt, so we pass through. Idempotent:
- * once folded the output carries cached_tokens (not cache_read_input_tokens),
- * so re-running takes the passthrough branch and does not double-add.
+ * EXCLUDES cache, so we fold cache into prompt — unless the upstream reported
+ * cache-inclusive input_tokens (detected via model or request-body estimate).
+ * OpenAI/Gemini report cached_tokens already counted inside prompt, so we pass
+ * through. Idempotent: once folded the output carries cached_tokens (not
+ * cache_read_input_tokens), so re-running takes the passthrough branch and
+ * does not double-add.
  *
  * @param {object} usage - a normalizeUsage()-shaped object
+ * @param {object} [options] - optional { model, requestBody, estimatedInputTokens }
  * @returns {object|null} canonical token object, or null for invalid input
  */
-export function canonicalizeUsage(usage) {
+export function canonicalizeUsage(usage, options = {}) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -177,7 +219,7 @@ export function canonicalizeUsage(usage) {
   let prompt = num(usage.prompt_tokens ?? usage.input_tokens);
   let cached;
 
-  // Claude path: prompt excludes cache; cache_read_input_tokens and/or
+  // Claude path: prompt usually excludes cache; cache_read_input_tokens and/or
   // cache_creation_input_tokens are separate. A cache-miss "first write" only
   // carries cache_creation_input_tokens (no cache_read_input_tokens yet), so
   // check both fields — otherwise a first-write request falls through to the
@@ -188,7 +230,9 @@ export function canonicalizeUsage(usage) {
   if (usage.cached_tokens === undefined &&
       (usage.cache_read_input_tokens !== undefined || usage.cache_creation_input_tokens !== undefined)) {
     cached = num(usage.cache_read_input_tokens);
-    prompt = prompt + cached + cacheCreation;
+    if (!isClaudePromptCacheInclusive(prompt, cached, cacheCreation, options)) {
+      prompt = prompt + cached + cacheCreation;
+    }
   } else {
     // OpenAI/Gemini path (or already-canonical input): prompt already includes cached_tokens.
     // Mirror the cacheCreation fallback above: buildUsage() only ever emits the

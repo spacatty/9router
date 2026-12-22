@@ -100,6 +100,73 @@ describe("canonicalizeUsage", () => {
     expect(out.cached_tokens).toBe(0);
     expect(out.cache_creation_input_tokens).toBe(500);
   });
+
+  it("does not double-count cache-inclusive Claude 5.6 input_tokens", () => {
+    // claude-opus-5-6 / claude-sonnet-5-6 report total (cache-inclusive) input_tokens
+    // with cache_read_input_tokens as a subset and cache_creation_input_tokens = 0.
+    const raw = {
+      prompt_tokens: 86377,
+      completion_tokens: 122,
+      cache_read_input_tokens: 83682,
+      cache_creation_input_tokens: 0,
+    };
+    const out = canonicalizeUsage(raw, { model: "claude-opus-5-6" });
+    expect(out.prompt_tokens).toBe(86377); // NOT 86377 + 83682 = 170059
+    expect(out.cached_tokens).toBe(83682);
+    expect(out.cache_creation_input_tokens).toBe(0);
+    expect(out.completion_tokens).toBe(122);
+    expect(out.total_tokens).toBe(86499);
+
+    // Idempotent on second pass
+    expect(canonicalizeUsage(out, { model: "claude-opus-5-6" })).toEqual(out);
+
+    // Cost bills only the 2,695 uncached tokens at $4/M + 83,682 cached at $0.20/M + 122 out at $20/M
+    const cost = calculateCostFromTokens(out, { input: 4, output: 20, cached: 0.2, cache_creation: 5 });
+    const expected = (2695 * 4 + 83682 * 0.2 + 122 * 20) / 1_000_000;
+    expect(cost).toBeCloseTo(expected, 12);
+    expect(cost).toBeCloseTo(0.03, 2);
+  });
+
+  it("detects cache-inclusive Claude-format providers via request-body token estimate", () => {
+    // Arbitrary model/provider returning cache-inclusive input_tokens alongside cache_read
+    const out = canonicalizeUsage(
+      {
+        prompt_tokens: 86377,
+        completion_tokens: 122,
+        cache_read_input_tokens: 83682,
+        cache_creation_input_tokens: 0,
+      },
+      { model: "custom-claude-proxy", estimatedInputTokens: 100000 }
+    );
+    expect(out.prompt_tokens).toBe(86377);
+    expect(out.cached_tokens).toBe(83682);
+  });
+
+  it("still folds classic cache-exclusive Claude usage when prompt >= cache_read", () => {
+    // Classic Anthropic: 10k cached prefix + 15k new uncached message (total ~25k, body est ~28k)
+    const out = canonicalizeUsage(
+      {
+        prompt_tokens: 15000,
+        completion_tokens: 100,
+        cache_read_input_tokens: 10000,
+        cache_creation_input_tokens: 0,
+      },
+      { model: "claude-opus-5-5", estimatedInputTokens: 28000 }
+    );
+    expect(out.prompt_tokens).toBe(25000);
+    expect(out.cached_tokens).toBe(10000);
+  });
+
+  it("toOpenAIUsage respects cache-inclusive Claude 5.6 responses", () => {
+    const u = toOpenAIUsage(
+      { input_tokens: 86377, output_tokens: 122, cache_read_input_tokens: 83682, cache_creation_input_tokens: 0 },
+      "claude",
+      { model: "claude-sonnet-5-6" }
+    );
+    expect(u.prompt_tokens).toBe(86377);
+    expect(u.prompt_tokens_details.cached_tokens).toBe(83682);
+    expect(u.total_tokens).toBe(86499);
+  });
 });
 
 describe("calculateCostFromTokens (canonical inclusive convention)", () => {

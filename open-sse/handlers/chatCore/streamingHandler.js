@@ -7,6 +7,7 @@ import { HTTP_STATUS, STREAM_STALL_TIMEOUT_MS } from "../../config/runtimeConfig
 import { buildAbortedResponsesTerminalBytes } from "../../utils/responsesStreamHelpers.js";
 import { buildStreamErrorBytes } from "../../utils/streamHelpers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
@@ -147,11 +148,14 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     const safeContent = contentObj?.content || "[Empty streaming response]";
     const safeThinking = contentObj?.thinking || null;
 
+    const requestBody = finalBody || translatedBody || body;
+    const canonicalUsage = canonicalizeUsage(usage, { model, requestBody }) || usage;
+
     requestLogAttempt?.complete({
       status: 200,
       ms: latency.total,
       ttftMs: latency.ttft,
-      usage,
+      usage: canonicalUsage,
       usageSource: usageMeta?.usageSource || (usageMeta?.reported ? "provider" : "missing"),
       upstreamRequestId,
       retryAfter,
@@ -160,7 +164,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency,
-      tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
+      tokens: canonicalUsage || { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: finalBody || translatedBody || null,
       providerResponse: safeContent,
@@ -172,8 +176,8 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     });
 
     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
-    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, label: "STREAM USAGE", silent: true });
-    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
+    saveUsageStats({ provider, model, tokens: canonicalUsage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, label: "STREAM USAGE", silent: true });
+    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage: canonicalUsage, latency, model, requestBody }));
   };
 
   return { onStreamComplete, streamDetailId };

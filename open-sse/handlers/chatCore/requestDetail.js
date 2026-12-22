@@ -99,8 +99,8 @@ export function buildRequestDetail(base, overrides = {}) {
 }
 
 // Build the "done" summary: duration, ttft, in/out tokens with cache breakdown
-export function formatDoneLine({ usage, latency }) {
-  const u = canonicalizeUsage(usage) || usage || {};
+export function formatDoneLine({ usage, latency, model = null, requestBody = null }) {
+  const u = canonicalizeUsage(usage, { model, requestBody }) || usage || {};
   const inTok = u.prompt_tokens ?? u.input_tokens ?? 0;
   const outTok = u.completion_tokens ?? u.output_tokens ?? 0;
   const cacheRead = u.cached_tokens ?? u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0;
@@ -118,7 +118,7 @@ export function formatDoneLine({ usage, latency }) {
 
 // `client` is the opaque per-request identity built app-side (src/lib/clientIdentity.js)
 // and carried on clientRawRequest.client; passed through untouched.
-export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, client = null, label = "USAGE", silent = false }) {
+export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, client = null, requestBody = null, label = "USAGE", silent = false }) {
   if (!tokens || typeof tokens !== "object") return;
 
   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
@@ -134,7 +134,7 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
 
   // Canonicalize to one storage convention (prompt_tokens cache-inclusive) so
   // cached/cache-creation tokens survive to cost calc + stats. See canonicalizeUsage.
-  const normalized = canonicalizeUsage(tokens) || {
+  const normalized = canonicalizeUsage(tokens, { model, requestBody }) || {
     prompt_tokens: tokens.prompt_tokens ?? tokens.input_tokens ?? 0,
     completion_tokens: tokens.completion_tokens ?? tokens.output_tokens ?? 0
   };

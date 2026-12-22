@@ -1,3 +1,5 @@
+import { isClaudePromptCacheInclusive } from "../../utils/usageTracking.js";
+
 // Build OpenAI usage object. Caller computes prompt/completion/total (provider math).
 // Optional details added only when > 0 (matches existing claude/gemini/codex behavior).
 export function buildUsage({ promptTokens, completionTokens, totalTokens, cachedTokens = 0, cacheCreationTokens = 0, reasoningTokens = 0 }) {
@@ -18,10 +20,12 @@ const n = (v) => (typeof v === "number" ? v : 0);
 // Per-provider raw token field-map + math. Returns buildUsage() args (NOT the usage object).
 // Keeps each provider's exact semantics: claude/gemini fold cache+reasoning, others don't.
 const USAGE_EXTRACTORS = {
-  claude(raw) {
+  claude(raw, options = {}) {
     const input = n(raw.input_tokens), output = n(raw.output_tokens);
     const cacheRead = n(raw.cache_read_input_tokens), cacheCreate = n(raw.cache_creation_input_tokens);
-    const prompt = input + cacheRead + cacheCreate;
+    const prompt = isClaudePromptCacheInclusive(input, cacheRead, cacheCreate, options)
+      ? input
+      : input + cacheRead + cacheCreate;
     return { promptTokens: prompt, completionTokens: output, totalTokens: prompt + output, cachedTokens: cacheRead, cacheCreationTokens: cacheCreate };
   },
   gemini(raw) {
@@ -68,8 +72,8 @@ const USAGE_EXTRACTORS = {
 };
 
 // Convert provider-native usage object → OpenAI usage. Returns null if no extractor/raw.
-export function toOpenAIUsage(raw, kind) {
+export function toOpenAIUsage(raw, kind, options = {}) {
   const extract = USAGE_EXTRACTORS[kind];
   if (!extract || !raw || typeof raw !== "object") return null;
-  return buildUsage(extract(raw));
+  return buildUsage(extract(raw, options));
 }

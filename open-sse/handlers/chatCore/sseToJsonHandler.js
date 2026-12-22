@@ -7,6 +7,7 @@ import { FORMATS } from "../../translator/formats.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { responsesToolCalls } from "../../translator/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
@@ -189,26 +190,26 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
       const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
       if (onRequestSuccess) await onRequestSuccess();
 
-      const usage = jsonResponse.usage || {};
+      const requestBody = finalBody || translatedBody || body;
+      const rawUsage = jsonResponse.usage || {};
+      const usage = canonicalizeUsage(rawUsage, { model, requestBody }) || rawUsage;
       const requestLogMs = Date.now() - requestStartTime;
       requestLogAttempt?.complete({
         status: 200,
         ms: requestLogMs,
         ttftMs: requestLogMs,
         usage,
-        usageSource: usage && Object.keys(usage).length ? "provider" : "missing",
+        usageSource: rawUsage && Object.keys(rawUsage).length ? "provider" : "missing",
         upstreamRequestId,
         retryAfter,
       });
       appendLog({ tokens: usage, status: "200 OK" });
-      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, silent: true });
-      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, silent: true });
+      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody }));
 
       // Same cache-inclusive total for the recorded detail, so the DB and the
       // client-facing usage can never disagree.
-      const inTokensForLog = (usage.input_tokens || 0)
-        + (usage.cache_read_input_tokens || usage.cached_tokens || 0)
-        + (usage.cache_creation_input_tokens || 0);
+      const inTokensForLog = usage.prompt_tokens ?? usage.input_tokens ?? 0;
       const { msgItem, textContent } = pickAssistantMessageForChatCompletion(jsonResponse.output);
       const totalLatency = Date.now() - requestStartTime;
 
@@ -353,20 +354,22 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
 
     if (onRequestSuccess) await onRequestSuccess();
 
-    const usage = parsed.usage || {};
+    const requestBody = finalBody || translatedBody || body;
+    const rawUsage = parsed.usage || {};
+    const usage = canonicalizeUsage(rawUsage, { model, requestBody }) || rawUsage;
     const requestLogMs = Date.now() - requestStartTime;
     requestLogAttempt?.complete({
       status: 200,
       ms: requestLogMs,
       ttftMs: requestLogMs,
       usage,
-      usageSource: usage && Object.keys(usage).length ? "provider" : "missing",
+      usageSource: rawUsage && Object.keys(rawUsage).length ? "provider" : "missing",
       upstreamRequestId,
       retryAfter,
     });
     appendLog({ tokens: usage, status: "200 OK" });
-    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, silent: true });
-    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
+    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, silent: true });
+    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody }));
 
     const totalLatency = Date.now() - requestStartTime;
     saveRequestDetail(buildRequestDetail({
