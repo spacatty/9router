@@ -32,6 +32,7 @@ const usageCache = new Map(); // token -> { promise } | { result, fetchedAt, exp
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   const force = options?.force === true;
+  const includeProfile = options?.includeProfile === true;
 
   if (!accessToken) {
     logUsageEvent({ step: "precheck", message: "No access token on this connection; no request made." });
@@ -62,6 +63,15 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
 
   const promise = (async () => {
     const result = await fetchClaudeUsageRaw(accessToken, proxyOptions);
+    // Subscription tier is live on the profile endpoint; best-effort, only for
+    // callers that asked for it (the dashboard quota fetch).
+    if (includeProfile && result?.quotas && !result.subscriptionTier) {
+      const profile = await getClaudeProfile(accessToken, proxyOptions).catch(() => null);
+      if (profile) {
+        if (profile.subscriptionTier) result.subscriptionTier = profile.subscriptionTier;
+        if (profile.planDisplayName) result.planDisplayName = profile.planDisplayName;
+      }
+    }
     // Only cache real quota data, not soft-failure {message: ...} payloads
     if (result?.quotas) {
       usageCache.set(accessToken, {
@@ -92,6 +102,41 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
 
   usageCache.set(accessToken, { promise });
   return promise;
+}
+
+/**
+ * Live account/profile lookup (best-effort). Returns the organization's
+ * rate_limit_tier (e.g. default_claude_max_20x), plan display name and
+ * organization type. Never throws — callers fall back to stored fields.
+ */
+export async function getClaudeProfile(accessToken, proxyOptions = null) {
+  if (!accessToken) return null;
+  try {
+    const response = await usageFetch("oauth-profile", CLAUDE_CONFIG.profileUrl, {
+      method: "GET",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        "anthropic-version": CLAUDE_CONFIG.apiVersion,
+        "User-Agent": CLAUDE_CONFIG.userAgent,
+      },
+    }, proxyOptions);
+    if (!response?.ok) return null;
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== "object") return null;
+    const org = data.organization && typeof data.organization === "object" ? data.organization : {};
+    const account = data.account && typeof data.account === "object" ? data.account : {};
+    const subscriptionTier = org.rate_limit_tier || org.organization_type || null;
+    const planDisplayName = org.plan_display_name || null;
+    return {
+      subscriptionTier: subscriptionTier ? String(subscriptionTier) : null,
+      planDisplayName: planDisplayName ? String(planDisplayName) : null,
+      organizationType: org.organization_type ? String(org.organization_type) : null,
+      email: account.email ? String(account.email) : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Short readable reason from an upstream error body ({ error: { message } } or text).

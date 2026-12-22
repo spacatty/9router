@@ -18,7 +18,7 @@ const SAFE_PSD_FIELDS = [
   "connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy",
   "githubLogin", "githubName", "githubEmail", "githubUserId",
   "username", "firstName", "lastName", "authMethod", "authKind",
-  "profileArn",
+  "profileArn", "subscriptionTier", "subscriptionPlanName", "chatgptPlanType",
 ];
 
 const DEFAULT_PAGE_SIZE = 20;

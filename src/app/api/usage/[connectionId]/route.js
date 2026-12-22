@@ -215,6 +215,20 @@ export async function GET(request, { params }) {
         }
       }
 
+      // Persist the live subscription tier revealed by the usage fetch so the
+      // provider connection row keeps showing it even before/without a quota read.
+      if (usage?.subscriptionTier && connection.providerSpecificData?.subscriptionTier !== usage.subscriptionTier) {
+        const nextPsd = {
+          ...(connection.providerSpecificData || {}),
+          subscriptionTier: usage.subscriptionTier,
+          ...(usage.planDisplayName ? { subscriptionPlanName: usage.planDisplayName } : {}),
+        };
+        try {
+          await updateProviderConnection(connection.id, { providerSpecificData: nextPsd });
+          connection.providerSpecificData = nextPsd;
+        } catch { /* tier persistence is best-effort */ }
+      }
+
       if (isRateLimited) {
         try {
           await releaseRateLimitFromUsage(connection.id, usage, readStartedAt);

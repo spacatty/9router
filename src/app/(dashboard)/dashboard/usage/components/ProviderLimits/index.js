@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useSearchParams, useRouter, usePathname } from "next/navigation";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import QuotaTable from "./QuotaTable";
+import { getSubscriptionTier } from "@/shared/utils/subscriptionTier";
 import Toggle from "@/shared/components/Toggle";
 import Tooltip from "@/shared/components/Tooltip";
 import { useDialogBehavior } from "@/shared/components/Modal";
@@ -131,6 +132,13 @@ function claudeGrantStatus(grant) {
 function providerLabel(providerId) {
   return AI_PROVIDERS[providerId]?.name || providerId;
 }
+
+const TIER_BADGE_CLASS = {
+  default: "bg-surface-2 text-text-muted",
+  primary: "bg-brand-500/10 text-brand-700 dark:text-brand-300",
+  info: "bg-blue-500/10 text-blue-700 dark:text-blue-400",
+  success: "bg-green-500/10 text-green-700 dark:text-green-400",
+};
 
 function formatCreditDate(value) {
   if (!value) return "N/A";
@@ -332,6 +340,7 @@ export default function ProviderLimits() {
       const quotaEntry = {
         quotas: parsedQuotas,
         plan: data.plan || null,
+        subscriptionTier: data.subscriptionTier || null,
         message: data.message || null,
         raw: data,
       };
@@ -1156,9 +1165,23 @@ export default function ProviderLimits() {
                       />
                     </div>
                     <div className="min-w-0">
-                      <h3 className="text-sm font-semibold text-text-primary truncate">
-                        {providerLabel(conn.provider)}
-                      </h3>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <h3 className="text-sm font-semibold text-text-primary truncate">
+                          {providerLabel(conn.provider)}
+                        </h3>
+                        {(() => {
+                          const tier = getSubscriptionTier(conn, quota?.subscriptionTier || quota?.plan);
+                          return tier ? (
+                            <span
+                              title={`Subscription tier: ${tier.raw}`}
+                              className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${TIER_BADGE_CLASS[tier.variant] || TIER_BADGE_CLASS.default}`}
+                            >
+                              <span className="material-symbols-outlined text-[11px]">workspace_premium</span>
+                              {tier.label}
+                            </span>
+                          ) : null;
+                        })()}
+                      </div>
                       {getConnectionLabel(conn) ? (
                         <p className="text-xs text-text-muted truncate">
                           {getConnectionLabel(conn)}

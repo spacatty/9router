@@ -1,4 +1,7 @@
 import { CLAUDE_CONFIG } from "../constants/oauth.js";
+import { PROVIDERS } from "open-sse/providers/index.js";
+
+const CLAUDE_PROFILE_URL = PROVIDERS.claude?.usage?.profileUrl || "https://api.anthropic.com/api/oauth/profile";
 
 const claude = {
   config: CLAUDE_CONFIG,
@@ -49,12 +52,45 @@ const claude = {
 
     return await response.json();
   },
-  mapTokens: (tokens) => ({
-    accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
-    expiresIn: tokens.expires_in,
-    scope: tokens.scope,
-  }),
+  // Best-effort: read the live subscription tier right at login so the
+  // connection row can show it before the first quota refresh.
+  postExchange: async (tokens) => {
+    if (!tokens?.access_token) return null;
+    try {
+      const response = await fetch(CLAUDE_PROFILE_URL, {
+        method: "GET",
+        headers: {
+          "Authorization": `Bearer ${tokens.access_token}`,
+          "anthropic-beta": "oauth-2025-04-20",
+          "anthropic-version": "2023-06-01",
+          "Accept": "application/json",
+        },
+      });
+      if (!response.ok) return null;
+      const data = await response.json();
+      const org = data?.organization && typeof data.organization === "object" ? data.organization : {};
+      const tier = org.rate_limit_tier || org.organization_type || null;
+      if (!tier && !org.plan_display_name) return null;
+      return {
+        subscriptionTier: tier ? String(tier) : null,
+        planDisplayName: org.plan_display_name ? String(org.plan_display_name) : null,
+      };
+    } catch {
+      return null;
+    }
+  },
+  mapTokens: (tokens, extra) => {
+    const psd = {};
+    if (extra?.subscriptionTier) psd.subscriptionTier = extra.subscriptionTier;
+    if (extra?.planDisplayName) psd.subscriptionPlanName = extra.planDisplayName;
+    return {
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      expiresIn: tokens.expires_in,
+      scope: tokens.scope,
+      ...(Object.keys(psd).length ? { providerSpecificData: psd } : {}),
+    };
+  },
 };
 
 export default claude;

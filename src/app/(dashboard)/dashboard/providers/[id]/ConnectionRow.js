@@ -7,6 +7,7 @@ import PropTypes from "prop-types";
 import { Badge, Toggle, Tooltip } from "@/shared/components";
 import CooldownTimer from "./CooldownTimer";
 import { KeyHealthPill } from "./KeyHealth";
+import { getSubscriptionTier } from "@/shared/utils/subscriptionTier";
 
 export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, onExport = null, onRecheck = null, rechecking = false, health = null, oneByOneStatus = null, autoPing = null }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
@@ -116,6 +117,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
     }
   };
 
+  const tier = getSubscriptionTier(connection);
   const rowAuthType = connection.authType || (isOAuth ? "oauth" : "apikey");
   const isOAuthConnection = rowAuthType === "oauth";
   const isCookieConnection = rowAuthType === "cookie";
@@ -224,6 +226,13 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             <Badge variant="default" size="sm">
               {authLabel}
             </Badge>
+            {tier && (
+              <Tooltip text={`Subscription tier reported by the provider (${tier.raw})`}>
+                <Badge variant={tier.variant} size="sm" icon="workspace_premium">
+                  {tier.label}
+                </Badge>
+              </Tooltip>
+            )}
             {hasAnyProxy && (
               <Badge variant={proxyBadgeVariant} size="sm">
                 Proxy
