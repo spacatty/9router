@@ -763,6 +763,27 @@ export function parseQuotaData(provider, data) {
         }
         break;
 
+      case "openrouter":
+        // Account credit balance (isCreditBalance) plus the per-key spend cap
+        // from /api/v1/key (absolute USD used/limit → progress bar).
+        if (data.quotas) {
+          Object.entries(data.quotas).forEach(([name, quota]) => {
+            normalizedQuotas.push({
+              name,
+              used: quota.used || 0,
+              total: quota.total || 0,
+              resetAt: quota.resetAt || null,
+              remainingPercentage: quota.remainingPercentage,
+              unlimited: quota.unlimited === true,
+              unit: quota.unit,
+              isCreditBalance: quota.isCreditBalance === true,
+              currency: quota.currency,
+              emptyMessage: quota.emptyMessage || null,
+            });
+          });
+        }
+        break;
+
       case "cursor":
         // Plan spend is USD (cents from GetCurrentPeriodUsage). Forward
         // remainingPercentage only — do not pass absolute remaining (UI treats it as %).
