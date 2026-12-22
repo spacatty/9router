@@ -6,6 +6,7 @@ import { RequestLogger, CardSkeleton, SegmentedControl } from "@/shared/componen
 import UsageStats from "@/shared/components/UsageStats";
 import RequestDetailsTab from "./components/RequestDetailsTab";
 import ApiKeysTab from "./components/ApiKeysTab";
+import RequestsTab from "./components/RequestsTab";
 
 const PERIODS = [
   { value: "today", label: "Today" },
@@ -31,7 +32,7 @@ function UsageContent() {
   const [period, setPeriod] = useState("today");
 
   const tabFromUrl = searchParams.get("tab");
-  const activeTab = tabFromUrl && ["overview", "logs", "details", "keys"].includes(tabFromUrl)
+  const activeTab = tabFromUrl && ["overview", "requests", "logs", "details", "keys"].includes(tabFromUrl)
     ? tabFromUrl
     : "overview";
 
@@ -49,6 +50,7 @@ function UsageContent() {
         <SegmentedControl
           options={[
             { value: "overview", label: "Overview" },
+            { value: "requests", label: "Requests" },
             { value: "details", label: "Details" },
             { value: "keys", label: "API Keys" },
           ]}
@@ -73,6 +75,7 @@ function UsageContent() {
         </Suspense>
       )}
       {activeTab === "logs" && <RequestLogger />}
+      {activeTab === "requests" && <RequestsTab />}
       {activeTab === "details" && <RequestDetailsTab />}
       {activeTab === "keys" && <ApiKeysTab />}
     </div>

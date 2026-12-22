@@ -27,9 +27,10 @@ import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
-import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels, extractClientApiKey } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { buildClientIdentity } from "@/lib/clientIdentity.js";
+import { createRequestLogContext, finalizeRequestLog } from "@/lib/requestLog.js";
 
 /**
  * Handle chat completion request
@@ -37,6 +38,19 @@ import { buildClientIdentity } from "@/lib/clientIdentity.js";
  * Format detection and translation handled by translator
  */
 export async function handleChat(request, clientRawRequest = null) {
+  const requestLog = createRequestLogContext({ request, clientRawRequest });
+  let response;
+  try {
+    response = await handleChatRequest(request, clientRawRequest, requestLog);
+  } catch (error) {
+    await finalizeRequestLog(requestLog, null, { error });
+    throw error;
+  }
+  await finalizeRequestLog(requestLog, response);
+  return response;
+}
+
+async function handleChatRequest(request, clientRawRequest = null, requestLog = null) {
   let body;
   try {
     body = await request.json();
@@ -54,10 +68,19 @@ export async function handleChat(request, clientRawRequest = null) {
       headers: Object.fromEntries(request.headers.entries())
     };
   }
+  if (requestLog) {
+    requestLog.setMeta({
+      endpoint: clientRawRequest.endpoint || null,
+      method: request.method || "POST",
+      requestedModel: body?.model || null,
+      stream: body?.stream === true,
+    });
+  }
   // Who sent this (IP / client fingerprint) — recorded with the usage row. Fail-open.
   if (clientRawRequest && !clientRawRequest.client) {
     try { clientRawRequest.client = buildClientIdentity(request, body); } catch { /* telemetry only */ }
   }
+  if (requestLog) requestLog.setClient(clientRawRequest?.client);
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
   // The capability travels in the anthropic-beta header, forwarded as-is.
@@ -72,6 +95,7 @@ export async function handleChat(request, clientRawRequest = null) {
   // Log API key (masked)
   const authHeader = request.headers.get("Authorization");
   const apiKey = extractApiKey(request);
+  if (requestLog) await requestLog.setApiKey(extractClientApiKey(request));
   if (authHeader && apiKey) {
     const masked = log.maskKey(apiKey);
     log.debug("AUTH", `API Key: ${masked}`);
@@ -133,7 +157,7 @@ export async function handleChat(request, clientRawRequest = null) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             cleanRawReq = { ...clientRawRequest, body: cleanBody };
           }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, requestLog);
         },
         log,
         comboName: modelStr,
@@ -149,7 +173,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, requestLog),
         adapterAdded
       ),
       log,
@@ -181,7 +205,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, requestLog),
         adapterAdded
       ),
       log,
@@ -190,13 +214,13 @@ export async function handleChat(request, clientRawRequest = null) {
     });
   }
 
-  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null, requestLog);
 }
 
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, requestLog = null) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -226,7 +250,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, requestLog);
           },
           log,
           comboName: modelStr,
@@ -244,7 +268,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, requestLog),
           adapterAdded
         ),
         log,
@@ -323,6 +347,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       credentials: refreshedCredentials,
       log,
       clientRawRequest,
+      requestLog,
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,

@@ -3,9 +3,10 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 import { USAGE_FETCH_LOG_COLUMNS, USAGE_FETCH_LOG_INDEXES } from "./migrations/003-usage-fetch-log.js";
+import { REQUEST_LOG_COLUMNS, REQUEST_LOG_INDEXES } from "./migrations/004-request-log.js";
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -177,6 +178,11 @@ export const TABLES = {
   usageFetchLog: {
     columns: USAGE_FETCH_LOG_COLUMNS,
     indexes: USAGE_FETCH_LOG_INDEXES,
+  },
+  // Per-request log including errors/retries (migration 004). See migrations/004-request-log.js.
+  requestLog: {
+    columns: REQUEST_LOG_COLUMNS,
+    indexes: REQUEST_LOG_INDEXES,
   },
 };
 

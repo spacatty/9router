@@ -234,7 +234,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, requestLogAttempt, upstreamRequestId, retryAfter }) {
   trackDone();
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
@@ -244,6 +244,15 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     const parsed = parseSSEToOpenAIResponse(sseText, model);
     if (!parsed) {
       appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      requestLogAttempt?.fail({
+        status: HTTP_STATUS.BAD_GATEWAY,
+        ms: Date.now() - requestStartTime,
+        error: "Invalid SSE response for non-streaming request",
+        errorBody: sseText,
+        upstreamRequestId,
+        retryAfter,
+        errorKind: "upstream",
+      });
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     }
     if (parsed.error) {
@@ -252,6 +261,15 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         ? upstreamStatus
         : HTTP_STATUS.BAD_GATEWAY;
       appendLog({ status: `FAILED ${status}` });
+      requestLogAttempt?.fail({
+        status,
+        ms: Date.now() - requestStartTime,
+        error: parsed.error.message || "Upstream SSE stream failed",
+        errorBody: JSON.stringify(parsed.error),
+        upstreamRequestId,
+        retryAfter,
+        errorKind: "upstream",
+      });
       return createErrorResult(status, parsed.error.message || "Upstream SSE stream failed");
     }
     responseBody = parsed;
@@ -261,6 +279,15 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     } catch (err) {
       appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
       console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
+      requestLogAttempt?.fail({
+        status: HTTP_STATUS.BAD_GATEWAY,
+        ms: Date.now() - requestStartTime,
+        error: `Invalid JSON response from ${provider}`,
+        errorBody: err.message,
+        upstreamRequestId,
+        retryAfter,
+        errorKind: "upstream",
+      });
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
     }
   }
@@ -283,6 +310,16 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   responseBody = decloakToolNames(responseBody, toolNameMap);
 
   const usage = extractUsageFromResponse(responseBody);
+  const requestLogMs = Date.now() - requestStartTime;
+  requestLogAttempt?.complete({
+    status: providerResponse.status || 200,
+    ms: requestLogMs,
+    ttftMs: requestLogMs,
+    usage,
+    usageSource: usage ? "provider" : "missing",
+    upstreamRequestId,
+    retryAfter,
+  });
   appendLog({ tokens: usage, status: "200 OK" });
   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));

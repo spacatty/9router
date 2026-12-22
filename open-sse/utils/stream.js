@@ -63,6 +63,7 @@ export function createSSEStream(options = {}) {
 
   let buffer = "";
   let usage = null;
+  let reportedUsageSeen = false;
 
   // Tool-call ids already sent to the client, keyed by the tool-call index.
   // A late fragment that opens a NEW index without an id must not reach the
@@ -114,6 +115,7 @@ export function createSSEStream(options = {}) {
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
     let finalUsage = isPassthrough ? usage : state?.usage;
+    const reportedUsage = reportedUsageSeen && hasValidUsage(finalUsage);
 
     if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
       finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
@@ -130,7 +132,11 @@ export function createSSEStream(options = {}) {
       onStreamComplete({
         content: accumulatedContent,
         thinking: accumulatedThinking
-      }, finalUsage, ttftAt);
+      }, finalUsage, ttftAt, {
+        usageSource: reportedUsage ? "provider" : "missing",
+        reported: reportedUsage,
+        estimated: !reportedUsage && hasValidUsage(finalUsage),
+      });
     }
   };
 
@@ -273,6 +279,7 @@ export function createSSEStream(options = {}) {
 
               const extracted = extractUsage(parsed);
               if (extracted) {
+                if (hasValidUsage(extracted)) reportedUsageSeen = true;
                 usage = mergeUsage(usage, extracted);
               }
 
@@ -403,7 +410,10 @@ export function createSSEStream(options = {}) {
 
         // Extract usage
         const extracted = extractUsage(parsed);
-        if (extracted) state.usage = mergeUsage(state.usage, extracted); // Keep original usage for logging
+        if (extracted) {
+          if (hasValidUsage(extracted)) reportedUsageSeen = true;
+          state.usage = mergeUsage(state.usage, extracted); // Keep original usage for logging
+        }
 
         // Responses same-format passthrough: re-emit with original event framing
         if (keepsOpenAIResponsesFormat && openAIResponsesEventName) {
@@ -524,7 +534,10 @@ export function createSSEStream(options = {}) {
             // Same accumulation the transform loop does, so finalizeStream() can
             // log a tail chunk's tokens instead of falling back to null.
             const extracted = extractUsage(parsed);
-            if (extracted) state.usage = mergeUsage(state.usage, extracted);
+            if (extracted) {
+              if (hasValidUsage(extracted)) reportedUsageSeen = true;
+              state.usage = mergeUsage(state.usage, extracted);
+            }
 
             const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
 

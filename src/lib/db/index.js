@@ -69,6 +69,13 @@ export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,
 } from "./repos/requestDetailsRepo.js";
 
+// Request log (all requests incl. errors/retries)
+export {
+  saveRequestLog, queryRequestLogs, getRequestLogById,
+  sanitizeLogText, normalizeRequestLogTokens, getRequestLogMaxRecords,
+  DEFAULT_REQUEST_LOG_MAX_RECORDS,
+} from "./repos/requestLogRepo.js";
+
 // Export/import full DB
 export async function exportDb() {
   const db = await getAdapter();

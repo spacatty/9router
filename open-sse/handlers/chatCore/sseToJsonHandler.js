@@ -187,7 +187,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, reqTag, log }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, reqTag, log, requestLogAttempt, upstreamRequestId, retryAfter }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
@@ -211,6 +211,16 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       if (onRequestSuccess) await onRequestSuccess();
 
       const usage = jsonResponse.usage || {};
+      const requestLogMs = Date.now() - requestStartTime;
+      requestLogAttempt?.complete({
+        status: 200,
+        ms: requestLogMs,
+        ttftMs: requestLogMs,
+        usage,
+        usageSource: usage && Object.keys(usage).length ? "provider" : "missing",
+        upstreamRequestId,
+        retryAfter,
+      });
       appendLog({ tokens: usage, status: "200 OK" });
       saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, silent: true });
       if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
@@ -298,8 +308,26 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       console.error("[ChatCore] Responses API SSE→JSON failed:", err);
       if (err instanceof ResponsesJsonIdleTimeoutError) {
         appendLog({ status: `FAILED ${HTTP_STATUS.GATEWAY_TIMEOUT}` });
+        requestLogAttempt?.fail({
+          status: HTTP_STATUS.GATEWAY_TIMEOUT,
+          ms: Date.now() - requestStartTime,
+          error: err.message,
+          errorBody: err.message,
+          upstreamRequestId,
+          retryAfter,
+          errorKind: "stream",
+        });
         return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, err.message);
       }
+      requestLogAttempt?.fail({
+        status: HTTP_STATUS.BAD_GATEWAY,
+        ms: Date.now() - requestStartTime,
+        error: "Failed to convert streaming response to JSON",
+        errorBody: err.message,
+        upstreamRequestId,
+        retryAfter,
+        errorKind: "stream",
+      });
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
     }
   }
@@ -308,7 +336,18 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   try {
     const sseText = await providerResponse.text();
     const parsed = parseSSEToOpenAIResponse(sseText, model);
-    if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
+    if (!parsed) {
+      requestLogAttempt?.fail({
+        status: HTTP_STATUS.BAD_GATEWAY,
+        ms: Date.now() - requestStartTime,
+        error: "Invalid SSE response for non-streaming request",
+        errorBody: sseText,
+        upstreamRequestId,
+        retryAfter,
+        errorKind: "upstream",
+      });
+      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
+    }
     if (parsed.error) {
       // Structured error chunks may carry the real upstream status (e.g. the
       // Qoder executor emits status 403 for billing envelopes). Preserve it so
@@ -318,6 +357,15 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       const status = Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599
         ? upstreamStatus
         : HTTP_STATUS.BAD_GATEWAY;
+      requestLogAttempt?.fail({
+        status,
+        ms: Date.now() - requestStartTime,
+        error: parsed.error.message || "Upstream SSE stream failed",
+        errorBody: JSON.stringify(parsed.error),
+        upstreamRequestId,
+        retryAfter,
+        errorKind: "upstream",
+      });
       return createErrorResult(
         status,
         parsed.error.message || "Upstream SSE stream failed"
@@ -327,6 +375,16 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     if (onRequestSuccess) await onRequestSuccess();
 
     const usage = parsed.usage || {};
+    const requestLogMs = Date.now() - requestStartTime;
+    requestLogAttempt?.complete({
+      status: 200,
+      ms: requestLogMs,
+      ttftMs: requestLogMs,
+      usage,
+      usageSource: usage && Object.keys(usage).length ? "provider" : "missing",
+      upstreamRequestId,
+      retryAfter,
+    });
     appendLog({ tokens: usage, status: "200 OK" });
     saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, silent: true });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
@@ -380,6 +438,15 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
   } catch (err) {
     console.error("[ChatCore] Chat Completions SSE→JSON failed:", err);
+    requestLogAttempt?.fail({
+      status: HTTP_STATUS.BAD_GATEWAY,
+      ms: Date.now() - requestStartTime,
+      error: "Failed to convert streaming response to JSON",
+      errorBody: err.message,
+      upstreamRequestId,
+      retryAfter,
+      errorKind: "stream",
+    });
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
   }
 }
