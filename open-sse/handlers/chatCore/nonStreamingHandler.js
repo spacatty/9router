@@ -1,6 +1,7 @@
 import { FORMATS } from "../../translator/formats.js";
 import { needsTranslation, responsesToolCalls } from "../../translator/index.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
+import { toOpenAIUsage } from "../../translator/concerns/usage.js";
 import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
 import { addBufferToUsage, filterUsageForFormat } from "../../utils/usageTracking.js";
 import { createErrorResult } from "../../utils/error.js";
@@ -128,14 +129,8 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     };
 
     if (usage) {
-      result.usage = {
-        prompt_tokens: (usage.promptTokenCount || 0) + (usage.thoughtsTokenCount || 0),
-        completion_tokens: usage.candidatesTokenCount || 0,
-        total_tokens: usage.totalTokenCount || 0
-      };
-      if (usage.thoughtsTokenCount > 0) {
-        result.usage.completion_tokens_details = { reasoning_tokens: usage.thoughtsTokenCount };
-      }
+      const translatedUsage = toOpenAIUsage(usage, "gemini");
+      if (translatedUsage) result.usage = translatedUsage;
     }
     return result;
   }
@@ -187,11 +182,8 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     };
 
     if (responseBody.usage) {
-      result.usage = {
-        prompt_tokens: responseBody.usage.input_tokens || 0,
-        completion_tokens: responseBody.usage.output_tokens || 0,
-        total_tokens: (responseBody.usage.input_tokens || 0) + (responseBody.usage.output_tokens || 0)
-      };
+      const translatedUsage = toOpenAIUsage(responseBody.usage, "claude", { model: responseBody.model });
+      if (translatedUsage) result.usage = translatedUsage;
     }
     return result;
   }
@@ -211,7 +203,7 @@ export async function handleNonStreamingResponse(options) {
   return readNonStreamingResponse(options).finally(options.trackDone);
 }
 
-async function readNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, appendLog, pxpipe, reqTag, log, requestLogAttempt, upstreamRequestId, retryAfter }) {
+async function readNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestBodyBytes = 0, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, appendLog, pxpipe, reqTag, log, requestLogAttempt, upstreamRequestId, retryAfter }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
 
@@ -287,7 +279,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
 
   const requestBody = finalBody || translatedBody || body;
   const rawUsage = extractUsageFromResponse(responseBody);
-  const usage = canonicalizeUsage(rawUsage, { model, requestBody }) || rawUsage;
+  const usage = canonicalizeUsage(rawUsage, { model, requestBody, requestBodyBytes }) || rawUsage;
   const requestLogMs = Date.now() - requestStartTime;
   requestLogAttempt?.complete({
     status: providerResponse.status || 200,
@@ -299,8 +291,8 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
     retryAfter,
   });
   appendLog({ tokens: usage, status: "200 OK" });
-  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, silent: true });
-  if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody }));
+  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, requestBodyBytes, silent: true });
+  if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody, requestBodyBytes }));
 
   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
     ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap)
@@ -335,7 +327,10 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
   }
 
   if (translatedResponse?.usage) {
-    translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
+    const clientUsage = translatedResponse.usage.estimated === true
+      ? addBufferToUsage(translatedResponse.usage)
+      : translatedResponse.usage;
+    translatedResponse.usage = filterUsageForFormat(clientUsage, sourceFormat);
   }
 
   // Strip reasoning_content only when content is non-empty.

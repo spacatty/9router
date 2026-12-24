@@ -172,7 +172,7 @@ export async function handleForcedSSEToJson(options) {
   return readForcedSSE(options).finally(options.trackDone);
 }
 
-async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, appendLog, reqTag, log, requestLogAttempt, upstreamRequestId, retryAfter }) {
+async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestBodyBytes = 0, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, appendLog, reqTag, log, requestLogAttempt, upstreamRequestId, retryAfter }) {
 
   const ctx = {
     provider, model, connectionId,
@@ -192,7 +192,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
 
       const requestBody = finalBody || translatedBody || body;
       const rawUsage = jsonResponse.usage || {};
-      const usage = canonicalizeUsage(rawUsage, { model, requestBody }) || rawUsage;
+      const usage = canonicalizeUsage(rawUsage, { model, requestBody, requestBodyBytes }) || rawUsage;
       const requestLogMs = Date.now() - requestStartTime;
       requestLogAttempt?.complete({
         status: 200,
@@ -204,19 +204,20 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
         retryAfter,
       });
       appendLog({ tokens: usage, status: "200 OK" });
-      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, silent: true });
-      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody }));
+      saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, requestBodyBytes, silent: true });
+      if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody, requestBodyBytes }));
 
       // Same cache-inclusive total for the recorded detail, so the DB and the
       // client-facing usage can never disagree.
       const inTokensForLog = usage.prompt_tokens ?? usage.input_tokens ?? 0;
+      const outTokensForLog = usage.completion_tokens ?? usage.output_tokens ?? 0;
       const { msgItem, textContent } = pickAssistantMessageForChatCompletion(jsonResponse.output);
       const totalLatency = Date.now() - requestStartTime;
 
       saveRequestDetail(buildRequestDetail({
         ...ctx,
         latency: { ttft: totalLatency, total: totalLatency },
-        tokens: { prompt_tokens: inTokensForLog, completion_tokens: usage.output_tokens || 0 },
+        tokens: { prompt_tokens: inTokensForLog, completion_tokens: outTokensForLog },
         response: { content: textContent, thinking: null, finish_reason: jsonResponse.status || "unknown" },
         status: "success"
       }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
@@ -227,15 +228,14 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
       }
 
       // Build client-format response.
-      // input_tokens EXCLUDES cached tokens on cache-capable upstreams, so summing
-      // only input+output under-reports prompt_tokens — measured: 2012 reported
-      // where the real prompt was ~5344 with 5332 served from cache. Fold the cache
-      // counters in, and keep them visible in prompt_tokens_details so a client can
+      // `usage` is already canonical (cache-inclusive `prompt_tokens` and
+      // `completion_tokens`), with `cached_tokens` / `cache_creation_input_tokens`
+      // as subsets. Keep them visible in prompt_tokens_details so a client can
       // tell a cache hit from a small prompt.
       const cacheRead = usage.cache_read_input_tokens || usage.cached_tokens || 0;
       const cacheCreate = usage.cache_creation_input_tokens || 0;
-      const inTokens = (usage.input_tokens || 0) + cacheRead + cacheCreate;
-      const outTokens = usage.output_tokens || 0;
+      const inTokens = usage.prompt_tokens ?? ((usage.input_tokens || 0) + cacheRead + cacheCreate);
+      const outTokens = usage.completion_tokens ?? usage.output_tokens ?? 0;
       const cacheDetails = (cacheRead > 0 || cacheCreate > 0)
         ? { prompt_tokens_details: {
               ...(cacheRead > 0 ? { cached_tokens: cacheRead } : {}),
@@ -356,7 +356,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
 
     const requestBody = finalBody || translatedBody || body;
     const rawUsage = parsed.usage || {};
-    const usage = canonicalizeUsage(rawUsage, { model, requestBody }) || rawUsage;
+    const usage = canonicalizeUsage(rawUsage, { model, requestBody, requestBodyBytes }) || rawUsage;
     const requestLogMs = Date.now() - requestStartTime;
     requestLogAttempt?.complete({
       status: 200,
@@ -368,8 +368,8 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
       retryAfter,
     });
     appendLog({ tokens: usage, status: "200 OK" });
-    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, silent: true });
-    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody }));
+    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, client: clientRawRequest?.client, requestBody, requestBodyBytes, silent: true });
+    if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime }, model, requestBody, requestBodyBytes }));
 
     const totalLatency = Date.now() - requestStartTime;
     saveRequestDetail(buildRequestDetail({
@@ -411,11 +411,11 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
     // lost on the non-streaming return path. Inlined (not imported from
     // nonStreamingHandler.js) to avoid a circular import: nonStreamingHandler
     // already imports parseSSEToOpenAIResponse from this module.
-    const finalBody = sourceFormat === FORMATS.OPENAI_RESPONSES
+    const responsePayload = sourceFormat === FORMATS.OPENAI_RESPONSES
       ? chatCompletionToResponses(parsed, customToolNames, toolNameMap)
       : restoreToolNames(sourceFormat === FORMATS.CLAUDE ? openAICompletionToClaudeMessage(parsed) : parsed, toolNameMap);
 
-    return { success: true, response: new Response(JSON.stringify(finalBody), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
+    return { success: true, response: new Response(JSON.stringify(responsePayload), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
   } catch (err) {
     console.error("[ChatCore] Chat Completions SSE→JSON failed:", err);
     requestLogAttempt?.fail({

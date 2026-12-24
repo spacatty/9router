@@ -693,9 +693,12 @@ export function calculateCostFromTokens(tokens, pricing) {
   }
 
   const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
-  cost += outputTokens * (rates.output / 1000000);
-
   const reasoningTokens = tokens.reasoning_tokens || 0;
+  // completion_tokens is reasoning-inclusive (see canonicalizeUsage): reasoning_tokens
+  // is a subset, so subtract it to avoid double-charging reasoning tokens.
+  const nonReasoningOutput = Math.max(0, outputTokens - reasoningTokens);
+  cost += nonReasoningOutput * (rates.output / 1000000);
+
   if (reasoningTokens > 0) {
     cost += reasoningTokens * ((rates.reasoning || rates.output) / 1000000);
   }

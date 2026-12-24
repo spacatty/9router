@@ -160,7 +160,7 @@ export function isCacheInclusiveClaudeModel(model) {
  * Determine whether a Claude-format usage object's `input_tokens` already
  * includes `cache_read_input_tokens` + `cache_creation_input_tokens`.
  */
-export function isClaudePromptCacheInclusive(prompt, cached, cacheCreation, { model, requestBody, estimatedInputTokens } = {}) {
+export function isClaudePromptCacheInclusive(prompt, cached, cacheCreation, { model, requestBody, requestBodyBytes, estimatedInputTokens } = {}) {
   const cacheTotal = cached + cacheCreation;
   if (cacheTotal <= 0 || prompt < cacheTotal) return false;
 
@@ -173,7 +173,9 @@ export function isClaudePromptCacheInclusive(prompt, cached, cacheCreation, { mo
   // alone is closer to it, upstream already reported cache-inclusive input_tokens.
   const est = Number.isFinite(estimatedInputTokens) && estimatedInputTokens > 0
     ? estimatedInputTokens
-    : (requestBody ? estimateInputTokens(requestBody) : 0);
+    : (Number.isFinite(requestBodyBytes) && requestBodyBytes > 0
+      ? Math.ceil(requestBodyBytes / 4)
+      : (requestBody ? estimateInputTokens(requestBody) : 0));
   if (est > 0 && cacheCreation === 0 && cached > 0) {
     const folded = prompt + cacheTotal;
     if (folded > est * 1.15 && Math.abs(Math.log(prompt / est)) < Math.abs(Math.log(folded / est))) {
@@ -208,8 +210,12 @@ export function canonicalizeUsage(usage, options = {}) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-  const completion = num(usage.completion_tokens ?? usage.output_tokens);
-  const reasoning = num(usage.reasoning_tokens);
+  let completion = num(usage.completion_tokens ?? usage.output_tokens);
+  const reasoning = num(
+    usage.reasoning_tokens
+    ?? usage.completion_tokens_details?.reasoning_tokens
+    ?? usage.output_tokens_details?.reasoning_tokens
+  );
   // Fall back to the nested prompt_tokens_details.cache_creation_tokens shape
   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
   // absent, so callers that pass a buildUsage() object through don't silently
@@ -238,7 +244,19 @@ export function canonicalizeUsage(usage, options = {}) {
     // Mirror the cacheCreation fallback above: buildUsage() only ever emits the
     // nested prompt_tokens_details.cached_tokens shape, so without this the
     // cache-read count is silently dropped on every buildUsage()-derived usage.
-    cached = num(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens);
+    cached = num(
+      usage.cached_tokens
+      ?? usage.prompt_tokens_details?.cached_tokens
+      ?? usage.input_tokens_details?.cached_tokens
+    );
+  }
+
+  // Canonical completion_tokens is reasoning-inclusive (matching OpenAI/Codex/
+  // DeepSeek and toOpenAIUsage("gemini")). Gemini's raw candidatesTokenCount
+  // excludes thoughtsTokenCount; fold it when marked or proven by total_tokens.
+  if (reasoning > 0 && (usage._reasoningExcluded ||
+      (usage.total_tokens !== undefined && num(usage.total_tokens) === prompt + completion + reasoning))) {
+    completion += reasoning;
   }
 
   const result = {
@@ -341,9 +359,16 @@ export function extractUsage(chunk) {
   // Antigravity wraps usageMetadata inside response: { response: { usageMetadata: {...} } }
   const usageMeta = chunk.usageMetadata || chunk.response?.usageMetadata;
   if (usageMeta && typeof usageMeta === "object") {
+    const prompt = typeof usageMeta.promptTokenCount === "number" ? usageMeta.promptTokenCount : 0;
+    const thoughts = typeof usageMeta.thoughtsTokenCount === "number" ? usageMeta.thoughtsTokenCount : 0;
+    const total = typeof usageMeta.totalTokenCount === "number" ? usageMeta.totalTokenCount : 0;
+    let candidates = typeof usageMeta.candidatesTokenCount === "number" ? usageMeta.candidatesTokenCount : 0;
+    if (candidates === 0 && total > 0) {
+      candidates = Math.max(0, total - prompt - thoughts);
+    }
     return normalizeUsage({
-      prompt_tokens: usageMeta.promptTokenCount || 0,
-      completion_tokens: usageMeta.candidatesTokenCount || 0,
+      prompt_tokens: prompt,
+      completion_tokens: candidates + thoughts,
       total_tokens: usageMeta.totalTokenCount,
       cached_tokens: usageMeta.cachedContentTokenCount,
       reasoning_tokens: usageMeta.thoughtsTokenCount
@@ -379,6 +404,14 @@ export function extractUsage(chunk) {
 export function mergeUsage(prev, next) {
   if (!prev) return next || null;
   if (!next) return prev;
+  // Real provider usage always replaces an earlier fallback estimate instead of
+  // losing to Math.max (which would keep the estimate's +2000 buffer).
+  if (prev.estimated && !next.estimated && hasValidUsage(next)) {
+    return { ...next };
+  }
+  if (!prev.estimated && hasValidUsage(prev) && next.estimated) {
+    return prev;
+  }
   const merged = { ...prev };
   const nextHasCache = next.cache_read_input_tokens != null || next.cache_creation_input_tokens != null;
   const prevHasCache = prev.cache_read_input_tokens != null || prev.cache_creation_input_tokens != null;
@@ -403,7 +436,10 @@ export function mergeUsage(prev, next) {
  * Estimate input tokens from request body
  * Calculate total body size for more accurate estimation
  */
-export function estimateInputTokens(body) {
+export function estimateInputTokens(body, bodyBytes = 0) {
+  if (Number.isFinite(bodyBytes) && bodyBytes > 0) {
+    return Math.ceil(bodyBytes / 4);
+  }
   if (!body || typeof body !== "object") return 0;
 
   try {
@@ -458,9 +494,9 @@ export function formatUsage(inputTokens, outputTokens, targetFormat) {
  * @param {number} contentLength - Content length for output token estimation
  * @param {string} targetFormat - Target format from FORMATS constant
  */
-export function estimateUsage(body, contentLength, targetFormat = FORMATS.OPENAI) {
+export function estimateUsage(body, contentLength, targetFormat = FORMATS.OPENAI, bodyBytes = 0) {
   return formatUsage(
-    estimateInputTokens(body),
+    estimateInputTokens(body, bodyBytes),
     estimateOutputTokens(contentLength),
     targetFormat
   );

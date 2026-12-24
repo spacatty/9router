@@ -70,45 +70,49 @@ function stopTextBlock(state, results) {
 
 // Convert OpenAI stream chunk to Claude format
 export function openaiToClaudeResponse(chunk, state) {
-  if (!chunk || !chunk.choices?.[0]) return null;
+  if (!chunk) return null;
 
-  const results = [];
-  const choice = chunk.choices[0];
-  const delta = choice.delta;
-
-  // Track usage from OpenAI chunk if available
+  // Track usage from OpenAI chunk if available (including trailing usage-only chunks with choices: [])
   if (chunk.usage && typeof chunk.usage === "object") {
     const promptTokens = typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : 0;
     const outputTokens = typeof chunk.usage.completion_tokens === "number" ? chunk.usage.completion_tokens : 0;
 
-    // Extract cache tokens from prompt_tokens_details
-    const cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens;
+    // Extract cache tokens from prompt_tokens_details (or DeepSeek prompt_cache_hit_tokens)
+    const cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens;
     const cacheCreationTokens = chunk.usage.prompt_tokens_details?.cache_creation_tokens;
-    const cacheReadTokens = typeof cachedTokens === "number" ? cachedTokens : 0;
-    const cacheCreateTokens = typeof cacheCreationTokens === "number" ? cacheCreationTokens : 0;
+    const cacheReadTokens = typeof cachedTokens === "number" && cachedTokens > 0 ? cachedTokens : 0;
+    const cacheCreateTokens = typeof cacheCreationTokens === "number" && cacheCreationTokens > 0 ? cacheCreationTokens : 0;
 
     // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
     // Because OpenAI's prompt_tokens includes all prompt-side tokens
-    const inputTokens = promptTokens - cacheReadTokens - cacheCreateTokens;
+    const inputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens);
 
-    state.usage = {
-      input_tokens: inputTokens,
-      output_tokens: outputTokens
-    };
+    if (promptTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0) {
+      state.usage = {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens
+      };
 
-    // Add cache_read_input_tokens if present
-    if (cacheReadTokens > 0) {
-      state.usage.cache_read_input_tokens = cacheReadTokens;
-    }
+      // Add cache_read_input_tokens if present
+      if (cacheReadTokens > 0) {
+        state.usage.cache_read_input_tokens = cacheReadTokens;
+      }
 
-    // Add cache_creation_input_tokens if present
-    if (cacheCreateTokens > 0) {
-      state.usage.cache_creation_input_tokens = cacheCreateTokens;
+      // Add cache_creation_input_tokens if present
+      if (cacheCreateTokens > 0) {
+        state.usage.cache_creation_input_tokens = cacheCreateTokens;
+      }
     }
 
     // Note: completion_tokens_details.reasoning_tokens is already included in output_tokens
     // No need to add separately as Claude expects total output_tokens
   }
+
+  if (!chunk.choices?.[0]) return null;
+
+  const results = [];
+  const choice = chunk.choices[0];
+  const delta = choice.delta;
 
   // First chunk - ALWAYS send message_start first
   if (!state.messageStartSent) {

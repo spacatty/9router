@@ -197,6 +197,27 @@ describe("calculateCostFromTokens (canonical inclusive convention)", () => {
     const cost = calculateCostFromTokens({ prompt_tokens: 100, completion_tokens: 50 }, pricing);
     expect(cost).toBeCloseTo((100 * 3 + 50 * 15) / 1_000_000, 12);
   });
+
+  it("does not double-charge reasoning_tokens when it is a subset of completion_tokens", () => {
+    // completion_tokens=1000 includes reasoning_tokens=600 -> 400 non-reasoning + 600 reasoning
+    const reasoningPricing = { input: 2, output: 10, reasoning: 20 };
+    const cost = calculateCostFromTokens(
+      { prompt_tokens: 500, completion_tokens: 1000, reasoning_tokens: 600 },
+      reasoningPricing
+    );
+    const expected = (500 * 2 + 400 * 10 + 600 * 20) / 1_000_000;
+    expect(cost).toBeCloseTo(expected, 12);
+  });
+
+  it("charges identical output and reasoning rates once (not 2x) for inclusive completion_tokens", () => {
+    const sameRate = { input: 2, output: 8, reasoning: 8 };
+    const cost = calculateCostFromTokens(
+      { prompt_tokens: 1000, completion_tokens: 1000, reasoning_tokens: 600 },
+      sameRate
+    );
+    const expected = (1000 * 2 + 1000 * 8) / 1_000_000;
+    expect(cost).toBeCloseTo(expected, 12);
+  });
 });
 
 describe("Anthropic streaming usage (message_start carries cache, message_delta output-only)", () => {

@@ -40,6 +40,30 @@ export function openAICompletionToClaudeMessage(responseBody) {
   if (content.length === 0) content.push({ type: CLAUDE_BLOCK.TEXT, text: "" });
 
   const usage = responseBody.usage || {};
+  const cacheReadRaw = usage.prompt_tokens_details?.cached_tokens
+    ?? usage.cached_tokens
+    ?? usage.cache_read_input_tokens
+    ?? usage.prompt_cache_hit_tokens;
+  const cacheCreateRaw = usage.prompt_tokens_details?.cache_creation_tokens
+    ?? usage.cache_creation_input_tokens;
+  const cacheReadTokens = typeof cacheReadRaw === "number" && cacheReadRaw > 0 ? cacheReadRaw : 0;
+  const cacheCreateTokens = typeof cacheCreateRaw === "number" && cacheCreateRaw > 0 ? cacheCreateRaw : 0;
+
+  // OpenAI prompt_tokens is cache-inclusive; Claude input_tokens excludes cached + cache_creation.
+  const inputTokens = typeof usage.prompt_tokens === "number"
+    ? Math.max(0, usage.prompt_tokens - cacheReadTokens - cacheCreateTokens)
+    : (typeof usage.input_tokens === "number" ? usage.input_tokens : 0);
+  const outputTokens = typeof usage.completion_tokens === "number"
+    ? usage.completion_tokens
+    : (typeof usage.output_tokens === "number" ? usage.output_tokens : 0);
+
+  const claudeUsage = {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+  };
+  if (cacheReadTokens > 0) claudeUsage.cache_read_input_tokens = cacheReadTokens;
+  if (cacheCreateTokens > 0) claudeUsage.cache_creation_input_tokens = cacheCreateTokens;
+
   return {
     id: String(responseBody.id || `msg_${Date.now()}`).replace(/^chatcmpl-/, ""),
     type: RESPONSES_ITEM.MESSAGE,
@@ -48,9 +72,6 @@ export function openAICompletionToClaudeMessage(responseBody) {
     content,
     stop_reason: fromOpenAIFinish(choice.finish_reason, FORMATS.CLAUDE),
     stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens || usage.input_tokens || 0,
-      output_tokens: usage.completion_tokens || usage.output_tokens || 0,
-    },
+    usage: claudeUsage,
   };
 }
