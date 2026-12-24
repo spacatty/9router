@@ -9,6 +9,12 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { calculateCost } from "./usageRepo.js";
 import { canonicalizeUsage, hasValidUsage } from "open-sse/utils/usageTracking.js";
 import { redactText } from "open-sse/services/usage/usageLogRedact.js";
+import {
+  AI_PROVIDERS,
+  OPENAI_COMPATIBLE_PREFIX,
+  ANTHROPIC_COMPATIBLE_PREFIX,
+  CUSTOM_EMBEDDING_PREFIX,
+} from "@/shared/constants/providers";
 
 export const DEFAULT_REQUEST_LOG_MAX_RECORDS = 5000;
 export const MAX_ERROR_BODY_CHARS = 2000;
@@ -25,6 +31,12 @@ const MAX_FILTER_VALUE_LEN = 200;
 
 const STATUS_FILTERS = new Set(["all", "errors", "5xx", "4xx", "2xx"]);
 const PERIODS = new Set(["1h", "24h", "7d", "30d", "all"]);
+
+// Registry display names for built-in provider ids (custom node ids are
+// resolved per-query against providerNodes in providerLabelFor).
+const BUILT_IN_PROVIDER_NAMES = new Map(
+  Object.values(AI_PROVIDERS).filter((p) => p.name).map((p) => [p.id, p.name])
+);
 
 export function getRequestLogMaxRecords() {
   const parsed = Number.parseInt(process.env.REQUEST_LOG_MAX_RECORDS || "", 10);
@@ -309,7 +321,46 @@ function formatRow(r) {
   };
 }
 
-function getOptions(db) {
+/**
+ * Resolve a human display name for a stored provider id.
+ * - Custom compatible/embedding nodes (ids like `anthropic-compatible-<uuid>`):
+ *   use the node's own name from the providerNodes table.
+ * - Built-in providers: use the registry display name.
+ * Falls back to the raw id when nothing is found.
+ * @param {string} providerId
+ * @param {Map<string, {name: string|null, type: string|null}>} [nodeById]
+ */
+function providerLabelFor(providerId, nodeById) {
+  if (!providerId) return null;
+  if (providerId.startsWith(OPENAI_COMPATIBLE_PREFIX)
+    || providerId.startsWith(ANTHROPIC_COMPATIBLE_PREFIX)
+    || providerId.startsWith(CUSTOM_EMBEDDING_PREFIX)) {
+    return nodeById?.get(providerId)?.name || providerId;
+  }
+  return BUILT_IN_PROVIDER_NAMES.get(providerId) || providerId;
+}
+
+/**
+ * Map every distinct stored provider id in the log to its human label.
+ * @param {object} db
+ * @param {Map<string, {name: string|null, type: string|null}>} [nodeById]
+ */
+export function buildProviderLabels(db, nodeById) {
+  let distinct;
+  try {
+    distinct = db.all(`SELECT DISTINCT provider FROM requestLog WHERE provider IS NOT NULL`);
+  } catch {
+    return {};
+  }
+  const labels = {};
+  for (const r of distinct) {
+    const label = providerLabelFor(r.provider, nodeById);
+    if (label && label !== r.provider) labels[r.provider] = label;
+  }
+  return labels;
+}
+
+function getOptions(db, nodeById) {
   const safeDistinct = (sql, params = []) => {
     try { return db.all(sql, params); } catch { return []; }
   };
@@ -327,10 +378,13 @@ function getOptions(db) {
       label: k.apiKeyName || k.apiKeyMasked || "Local (No API Key)",
       sub: k.apiKeyMasked || null,
     })),
-    providers: safeDistinct(`SELECT DISTINCT provider FROM requestLog WHERE provider IS NOT NULL ORDER BY provider ASC LIMIT 500`).map((r) => r.provider),
+    providers: safeDistinct(`SELECT DISTINCT provider FROM requestLog WHERE provider IS NOT NULL ORDER BY provider ASC LIMIT 500`).map((r) => ({
+      value: r.provider,
+      label: providerLabelFor(r.provider, nodeById),
+    })),
     accounts: accountRows.map((a) => ({
       value: a.connectionId,
-      label: `${a.provider || "unknown"} · ${a.accountName || String(a.connectionId).slice(0, 8)}`,
+      label: `${providerLabelFor(a.provider, nodeById) || "unknown"} · ${a.accountName || String(a.connectionId).slice(0, 8)}`,
     })),
     models: safeDistinct(`SELECT DISTINCT model FROM requestLog WHERE model IS NOT NULL ORDER BY model ASC LIMIT 500`).map((r) => r.model),
   };
@@ -347,6 +401,16 @@ export async function queryRequestLogs(rawFilters = {}, options = {}) {
   const filters = normalizeFilters(rawFilters);
   const { where, params } = buildWhere(filters, now);
 
+  // Resolve custom node names (compatible/embedding nodes store ids like
+  // `anthropic-compatible-<uuid>` in the log; the node table has the display name).
+  let nodeById;
+  try {
+    const nodes = db.all(`SELECT id, type, name FROM providerNodes`);
+    nodeById = new Map(nodes.map((n) => [n.id, n]));
+  } catch {
+    nodeById = new Map();
+  }
+
   const totalItems = db.get(`SELECT COUNT(*) AS c FROM requestLog ${where}`, params)?.c || 0;
   const totalPages = Math.max(1, Math.ceil(totalItems / filters.pageSize));
   const page = Math.min(filters.page, totalPages);
@@ -355,7 +419,11 @@ export async function queryRequestLogs(rawFilters = {}, options = {}) {
   const rows = db.all(
     `SELECT * FROM requestLog ${where} ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`,
     [...params, filters.pageSize, offset]
-  ).map(formatRow);
+  ).map((r) => {
+    const row = formatRow(r);
+    row.providerLabel = providerLabelFor(r.provider, nodeById);
+    return row;
+  });
 
   const agg = db.get(
     `SELECT
@@ -443,9 +511,10 @@ export async function queryRequestLogs(rawFilters = {}, options = {}) {
   );
   const errorBreakdown = breakdownRows.map((r) => {
     const account = r.accountName || (r.connectionId ? String(r.connectionId).slice(0, 8) : "—");
+    const label = `${providerLabelFor(r.provider, nodeById) || "unknown"} · ${account}`;
     return {
-      key: `${r.provider || "unknown"} · ${account}`,
-      label: `${r.provider || "unknown"} · ${account}`,
+      key: label,
+      label,
       total: r.total || 0,
       e4: r.e4 || 0,
       e5: r.e5 || 0,
@@ -458,7 +527,7 @@ export async function queryRequestLogs(rawFilters = {}, options = {}) {
     summary,
     timeline: buckets,
     errorBreakdown,
-    options: getOptions(db),
+    options: getOptions(db, nodeById),
     filters,
   };
 }

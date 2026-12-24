@@ -1,13 +1,29 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import Card from "@/shared/components/Card";
-import Badge from "@/shared/components/Badge";
-import Button from "@/shared/components/Button";
+import { useState, useEffect, useMemo } from "react";
 import Pagination from "@/shared/components/Pagination";
 import SegmentedControl from "@/shared/components/SegmentedControl";
 import { cn } from "@/shared/utils/cn";
 import { fmt, fmtTime } from "./UsageTable";
+import { fmtCompact } from "./requestsFormat";
+import {
+  CountPill,
+  EmptyState,
+  FilterPillChip,
+  FilterPillInput,
+  FilterPillSelect,
+  InspectorHeader,
+  InspectorKV,
+  InspectorPane,
+  InspectorSection,
+  ShareBar,
+  SplitTableCard,
+  SplitTableHeader,
+  SplitTableRow,
+  SplitTableScroll,
+  StatusPill,
+  TokenRatioBar,
+} from "./UsageSplitTable";
 
 const PERIODS = [
   { value: "24h", label: "24h" },
@@ -17,227 +33,443 @@ const PERIODS = [
 ];
 
 const fmtCost = (n) => `$${(n || 0).toFixed(2)}`;
-const th = "px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-text-muted";
-const td = "px-4 py-2.5 text-sm text-text-main";
-const inputCls = cn(
-  "h-9 px-3 rounded-lg border border-black/10 dark:border-white/10 bg-surface",
-  "w-full min-w-0 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/20"
-);
+const KEYS_GRID = "grid-cols-[minmax(0,1.45fr)_136px_86px_92px]";
+const LATEST_GRID = "grid-cols-[minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_94px_66px]";
 
-function NewBadge({ title }) {
-  return (
-    <span title={title}>
-      <Badge variant="warning" size="sm" icon="fiber_new">NEW</Badge>
-    </span>
-  );
+function fmtShortTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function ClientLabel({ app, userAgent, os, arch }) {
+function ClientLabelText({ app, userAgent, os, arch }) {
   const primary = app || (userAgent ? userAgent.split(" ")[0] : null);
   const platform = [os, arch].filter(Boolean).join("/");
-  if (!primary && !platform) return <span className="text-text-muted">unknown</span>;
-  return (
-    <span className="flex min-w-0 flex-col" title={userAgent || ""}>
-      <span className="truncate">{primary || "—"}</span>
-      {platform && <span className="truncate text-xs text-text-muted">{platform}</span>}
-    </span>
-  );
+  if (!primary && !platform) return "unknown";
+  if (primary && platform) return `${primary} · ${platform}`;
+  return primary || platform;
 }
 
-function HashChip({ hash, onClick }) {
-  if (!hash) return <span className="text-text-muted">—</span>;
-  return (
-    <button type="button" onClick={onClick} className="font-mono text-xs text-primary hover:underline" title="Filter requests by this client">
-      {hash.slice(0, 10)}
-    </button>
-  );
-}
-
-function IpChip({ ip, onClick }) {
-  if (!ip) return <span className="text-text-muted" title="No proxy-verified IP (request did not pass through custom-server)">—</span>;
-  return (
-    <button type="button" onClick={onClick} className="font-mono text-xs hover:underline" title="Filter requests by this IP">
-      {ip}
-    </button>
-  );
-}
-
-function KeysTable({ data, selectedRef, onSelect }) {
-  const keys = data?.keys || [];
-  const total = keys.reduce((s, k) => s + k.requests, 0) || 1;
-  return (
-    <Card padding="none">
-      <div className="flex items-center justify-between border-b border-black/5 px-4 py-3 dark:border-white/5">
-        <span className="text-sm font-semibold text-text-main">Usage by API key</span>
-        <span className="text-xs text-text-muted">NEW = client/IP first seen in the last {data?.newWindowHours || 48}h on an older key</span>
-      </div>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[900px]">
-          <thead>
-            <tr className="border-b border-black/5 dark:border-white/5">
-              <th className={th}>Key</th>
-              <th className={cn(th, "text-right")}>Requests</th>
-              <th className={th}>Share</th>
-              <th className={cn(th, "text-right")}>Tokens</th>
-              <th className={cn(th, "text-right")}>Cost</th>
-              <th className={cn(th, "text-right")}>IPs</th>
-              <th className={cn(th, "text-right")}>Clients</th>
-              <th className={th}>Last used</th>
-            </tr>
-          </thead>
-          <tbody>
-            {keys.length === 0 ? (
-              <tr><td colSpan="8" className="p-8 text-center text-sm text-text-muted">No API key usage recorded yet</td></tr>
-            ) : keys.map((k) => {
-              const pct = Math.round((k.requests / total) * 100);
-              return (
-                <tr
-                  key={k.keyRef}
-                  onClick={() => onSelect(k.keyRef === selectedRef ? null : k.keyRef)}
-                  className={cn(
-                    "cursor-pointer border-b border-black/5 transition-colors last:border-b-0 hover:bg-black/[0.02] dark:border-white/5 dark:hover:bg-white/[0.02]",
-                    k.keyRef === selectedRef && "bg-primary/5"
-                  )}
-                >
-                  <td className={td}>
-                    <div className="flex min-w-0 flex-col">
-                      <span className="flex items-center gap-2 font-medium">
-                        {k.keyName}
-                        {k.keyActive === false && <Badge size="sm">inactive</Badge>}
-                        {(k.newClients > 0 || k.newIps > 0) && (
-                          <NewBadge title={`${k.newClients} new client(s), ${k.newIps} new IP(s)`} />
-                        )}
-                      </span>
-                      {k.apiKeyMasked && <span className="font-mono text-xs text-text-muted">{k.apiKeyMasked}</span>}
-                    </div>
-                  </td>
-                  <td className={cn(td, "text-right font-mono")}>{fmt(k.requests)}</td>
-                  <td className={td}>
-                    <div className="flex items-center gap-2">
-                      <div className="h-1.5 w-24 overflow-hidden rounded-full bg-black/5 dark:bg-white/10">
-                        <div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} />
-                      </div>
-                      <span className="text-xs text-text-muted">{pct}%</span>
-                    </div>
-                  </td>
-                  <td className={cn(td, "text-right font-mono")}>{fmt(k.totalTokens)}</td>
-                  <td className={cn(td, "text-right font-mono")}>{fmtCost(k.cost)}</td>
-                  <td className={cn(td, "text-right font-mono")}>{fmt(k.distinctIps)}</td>
-                  <td className={cn(td, "text-right font-mono")}>{fmt(k.distinctClients)}</td>
-                  <td className={cn(td, "whitespace-nowrap text-text-muted")} title={k.lastUsed || ""}>{fmtTime(k.lastUsed)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </Card>
-  );
-}
-
-function KeyClients({ keyRef, period, onFilter }) {
-  // { url, data } — loading is derived: the stored result belongs to a different URL.
-  const url = `/api/usage/api-keys/clients?${new URLSearchParams({ keyRef, period })}`;
+function KeyInspectorPane({ keyRow, period, activeKeyFilter, onFilterRequests, onToggleKeyFilter }) {
+  const keyRef = keyRow?.keyRef || null;
+  const url = keyRef ? `/api/usage/api-keys/clients?${new URLSearchParams({ keyRef, period })}` : null;
   const [result, setResult] = useState({ url: null, data: null });
 
   useEffect(() => {
+    if (!url) return;
     let cancelled = false;
     fetch(url)
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null)
-      .then((d) => { if (!cancelled) setResult({ url, data: d }); });
+      .then((d) => {
+        if (!cancelled) setResult({ url, data: d });
+      });
     return () => { cancelled = true; };
   }, [url]);
 
+  if (!keyRow) {
+    return (
+      <InspectorPane maxHeightClass="max-h-[380px]" className="items-center justify-center text-center text-text-muted">
+        Select an API key to inspect its clients, observed IPs, and recent activity.
+      </InspectorPane>
+    );
+  }
+
   const loading = result.url !== url;
-  const data = result.data;
-  if (loading && !data) return <Card padding="md"><span className="text-sm text-text-muted">Loading clients…</span></Card>;
-  if (!data) return null;
+  const data = result.url === url ? result.data : null;
+  const clients = data?.clients || [];
+  const ips = data?.ips || [];
+  const isFilteredToKey = activeKeyFilter === keyRow.keyRef;
 
   return (
-    <Card padding="none">
-      <div className="flex flex-col gap-1 border-b border-black/5 px-4 py-3 dark:border-white/5">
-        <span className="text-sm font-semibold text-text-main">Clients using {data.key?.keyName}</span>
-        <span className="text-xs text-text-muted">
-          IP is resolved by the server (trusted only via TRUSTED_PROXIES). App / OS / user-agent are <b>client-reported</b> and can be faked.
-          {!data.newFlags?.enabled && (
-            data.newFlags?.baselineReady
-              ? " NEW flags are off for this key: it is younger than the NEW window."
-              : " NEW flags turn on once client capture has been running longer than the NEW window."
-          )}
-        </span>
-      </div>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[960px]">
-          <thead>
-            <tr className="border-b border-black/5 dark:border-white/5">
-              <th className={th}>Client</th>
-              <th className={th}>Last IP</th>
-              <th className={th}>App / UA (client-reported)</th>
-              <th className={th}>Device / session</th>
-              <th className={th}>First seen</th>
-              <th className={th}>Last seen</th>
-              <th className={cn(th, "text-right")}>Requests</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.clients.length === 0 ? (
-              <tr><td colSpan="7" className="p-6 text-center text-sm text-text-muted">No clients in this period</td></tr>
-            ) : data.clients.map((c) => (
-              <tr key={c.clientHash || "legacy"} className={cn("border-b border-black/5 last:border-b-0 dark:border-white/5", c.isNew && "bg-yellow-500/5")}>
-                <td className={td}>
-                  <span className="flex items-center gap-2">
-                    {c.clientHash ? <HashChip hash={c.clientHash} onClick={() => onFilter({ clientHash: c.clientHash })} /> : <span className="text-xs text-text-muted">before capture</span>}
-                    {c.isNew && <NewBadge title="First seen for this key within the NEW window" />}
+    <InspectorPane maxHeightClass="max-h-[380px]">
+      <InspectorHeader
+        title={keyRow.keyName}
+        subtitle={`${keyRow.apiKeyMasked || "—"} · ${fmtCompact(keyRow.totalTokens)} tokens`}
+        right={
+          <span className="text-[13px] font-semibold tabular-nums text-text-main">
+            {fmtCost(keyRow.cost)}
+          </span>
+        }
+      />
+
+      <InspectorSection>
+        <InspectorKV label="Requests" value={fmt(keyRow.requests)} />
+        <InspectorKV label="Distinct IPs / Clients" value={`${fmt(keyRow.distinctIps)} / ${fmt(keyRow.distinctClients)}`} />
+        <InspectorKV label="Last used" value={fmtTime(keyRow.lastUsed)} title={keyRow.lastUsed || undefined} />
+      </InspectorSection>
+
+      {/* Clients list */}
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-text-muted">
+            Clients ({loading ? "…" : clients.length})
+          </span>
+          <span className="text-[10.5px] text-text-subtle">Click to filter requests</span>
+        </div>
+
+        {loading ? (
+          <div className="flex items-center gap-2 rounded-[12px] lg-inset px-3 py-4 text-xs text-text-muted">
+            <span className="material-symbols-outlined animate-spin text-[15px]">progress_activity</span>
+            Loading clients…
+          </div>
+        ) : clients.length === 0 ? (
+          <div className="rounded-[12px] lg-inset px-3 py-3 text-xs text-text-muted">
+            No clients in this period
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            {clients.map((c) => (
+              <button
+                key={c.clientHash || "legacy"}
+                type="button"
+                onClick={() => c.clientHash && onFilterRequests({ keyRef: keyRow.keyRef, clientHash: c.clientHash, ip: null })}
+                disabled={!c.clientHash}
+                className={cn(
+                  "flex flex-col gap-1 rounded-[12px] border border-border bg-surface px-2.5 py-2 text-left transition-colors",
+                  c.clientHash ? "hover:border-primary/45" : "cursor-default opacity-80",
+                  c.isNew && "border-amber-500/35 bg-amber-500/[0.04]"
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {c.clientHash ? (
+                      <span className="font-mono text-[11.5px] font-medium text-brand-700 dark:text-brand-300">
+                        {c.clientHash.slice(0, 10)}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-text-muted">before capture</span>
+                    )}
+                    {c.isNew && (
+                      <StatusPill tone="warning" dot={false} className="px-1.5 py-0 text-[9.5px]">
+                        NEW
+                      </StatusPill>
+                    )}
                   </span>
-                </td>
-                <td className={td}><IpChip ip={c.ip} onClick={() => onFilter({ ip: c.ip })} />{c.distinctIps > 1 && <span className="ml-1 text-xs text-text-muted">+{c.distinctIps - 1}</span>}</td>
-                <td className={cn(td, "max-w-[260px]")}><ClientLabel {...c} /></td>
-                <td className={cn(td, "font-mono text-xs text-text-muted")}>
-                  {c.deviceId ? `dev ${c.deviceId.slice(0, 8)}` : "—"}
-                  {c.sessionId ? <span className="block truncate max-w-[180px]" title={c.sessionId}>ses {c.sessionId.slice(0, 8)}</span> : null}
-                </td>
-                <td className={cn(td, "whitespace-nowrap text-text-muted")} title={c.firstSeen}>{fmtTime(c.firstSeen)}</td>
-                <td className={cn(td, "whitespace-nowrap text-text-muted")} title={c.lastSeen}>{fmtTime(c.lastSeen)}</td>
-                <td className={cn(td, "text-right font-mono")}>{fmt(c.requests)}</td>
-              </tr>
+                  <span className="shrink-0 font-semibold tabular-nums text-text-main">
+                    {fmt(c.requests)} req
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
+                  <span className="truncate" title={c.userAgent || ""}>
+                    <ClientLabelText {...c} />
+                  </span>
+                  <span className="shrink-0 font-mono">
+                    {c.ip || "—"}
+                    {c.distinctIps > 1 ? ` +${c.distinctIps - 1}` : ""}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10.5px] text-text-subtle">
+                  <span className="truncate font-mono">
+                    {c.deviceId ? `dev ${c.deviceId.slice(0, 8)}` : ""}
+                    {c.sessionId ? `${c.deviceId ? " · " : ""}ses ${c.sessionId.slice(0, 8)}` : ""}
+                  </span>
+                  <span className="shrink-0 tabular-nums">
+                    {fmtTime(c.firstSeen)} → {fmtTime(c.lastSeen)}
+                  </span>
+                </div>
+              </button>
             ))}
-          </tbody>
-        </table>
+          </div>
+        )}
       </div>
-      {data.ips.length > 0 && (
-        <div className="border-t border-black/5 px-4 py-3 dark:border-white/5">
-          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-muted">IPs</div>
-          <div className="flex flex-wrap gap-2">
-            {data.ips.map((ip) => (
+
+      {/* Observed IPs */}
+      {ips.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[11px] font-medium text-text-muted">Observed IPs ({ips.length})</span>
+          <div className="flex flex-wrap gap-1.5">
+            {ips.map((ip) => (
               <button
                 key={ip.ip}
                 type="button"
-                onClick={() => onFilter({ ip: ip.ip })}
-                className={cn(
-                  "flex items-center gap-2 rounded-lg border px-2.5 py-1 text-xs",
-                  ip.isNew ? "border-yellow-500/40 bg-yellow-500/10" : "border-black/10 dark:border-white/10"
-                )}
+                onClick={() => onFilterRequests({ keyRef: keyRow.keyRef, ip: ip.ip, clientHash: null })}
                 title={`first ${ip.firstSeen} · last ${ip.lastSeen} · ${ip.clients} client(s)`}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                  ip.isNew
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : "border-border bg-surface text-text-main hover:border-primary/45"
+                )}
               >
                 <span className="font-mono">{ip.ip}</span>
-                <span className="text-text-muted">{fmt(ip.requests)} req</span>
-                {ip.isNew && <span className="font-semibold text-yellow-600 dark:text-yellow-400">NEW</span>}
+                <span className="tabular-nums text-text-muted">{fmt(ip.requests)}</span>
+                {ip.isNew && <span className="text-[10px] font-semibold">NEW</span>}
               </button>
             ))}
           </div>
         </div>
       )}
-    </Card>
+
+      {data && !data.newFlags?.enabled && (
+        <p className="text-[10.5px] leading-relaxed text-text-subtle">
+          {data.newFlags?.baselineReady
+            ? "NEW flags are off for this key: it is younger than the NEW window."
+            : "NEW flags activate once client capture runs longer than the NEW window."}
+        </p>
+      )}
+
+      <button
+        type="button"
+        onClick={() => onToggleKeyFilter(keyRow.keyRef)}
+        className={cn(
+          "w-full rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors",
+          isFilteredToKey
+            ? "border-primary bg-primary text-white hover:bg-primary-hover"
+            : "border-primary/35 bg-primary/10 text-brand-700 hover:bg-primary hover:text-white dark:text-brand-300"
+        )}
+      >
+        {isFilteredToKey ? `Showing ${keyRow.keyName} requests · Show all` : `Filter requests by ${keyRow.keyName} ↓`}
+      </button>
+    </InspectorPane>
   );
 }
 
-function RequestsTable({ keys, filters, setFilters, period }) {
-  // The parent remounts this component (key) when filters/period change, which resets
-  // page and draft inputs without effects.
+function KeysSplitCard({ data, period, selectedRef, activeKeyFilter, onInspect, onFilterRequests, onToggleKeyFilter }) {
+  const [search, setSearch] = useState("");
+  const [newOnly, setNewOnly] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  const keys = useMemo(() => data?.keys || [], [data]);
+  const totalRequests = keys.reduce((s, k) => s + k.requests, 0) || 1;
+  const totalCost = keys.reduce((s, k) => s + (k.cost || 0), 0);
+  const newCount = keys.filter((k) => k.newClients > 0 || k.newIps > 0).length;
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return keys.filter((k) => {
+      if (newOnly && !(k.newClients > 0 || k.newIps > 0)) return false;
+      if (q && !`${k.keyName || ""} ${k.apiKeyMasked || ""}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [keys, search, newOnly]);
+
+  const inspectedKey = filtered.find((k) => k.keyRef === selectedRef) || filtered[0] || null;
+
+  return (
+    <SplitTableCard
+      inspectorOpen={inspectorOpen}
+      toolbar={
+        <>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-2 text-sm font-semibold text-text-main">
+              Usage by API key
+              <CountPill>{filtered.length}</CountPill>
+            </span>
+            <FilterPillInput
+              value={search}
+              onChange={setSearch}
+              placeholder="Filter key name or prefix…"
+              className="w-full sm:w-[210px]"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <FilterPillChip
+              active={newOnly}
+              onClick={() => setNewOnly((v) => !v)}
+              disabled={newCount === 0 && !newOnly}
+              title={`NEW = client/IP first seen in the last ${data?.newWindowHours || 48}h on an older key`}
+            >
+              New client/IP ({newCount})
+            </FilterPillChip>
+            <FilterPillChip
+              active={inspectorOpen}
+              onClick={() => setInspectorOpen((o) => !o)}
+              icon="dock_to_right"
+            >
+              Inspector
+            </FilterPillChip>
+          </div>
+        </>
+      }
+      list={
+        <SplitTableScroll maxHeightClass="max-h-[380px]">
+          <div className="min-w-[480px]">
+            <SplitTableHeader className={KEYS_GRID}>
+              <span>API key</span>
+              <span>Requests · share</span>
+              <span className="text-right">Cost · tok</span>
+              <span className="text-right">Last used</span>
+            </SplitTableHeader>
+
+            {filtered.length === 0 ? (
+              <EmptyState message={keys.length === 0 ? "No API key usage recorded yet." : "No keys match this filter."} />
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {filtered.map((k) => {
+                  const pct = Math.round((k.requests / totalRequests) * 100);
+                  const isSelected = inspectedKey?.keyRef === k.keyRef;
+                  const hasNew = k.newClients > 0 || k.newIps > 0;
+                  return (
+                    <SplitTableRow
+                      key={k.keyRef}
+                      selected={isSelected}
+                      onClick={() => {
+                        onInspect(k.keyRef);
+                        if (!inspectorOpen) setInspectorOpen(true);
+                      }}
+                      className={KEYS_GRID}
+                    >
+                      <div className="flex min-w-0 flex-col">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-medium text-text-main">{k.keyName}</span>
+                          {k.keyActive === false && (
+                            <StatusPill tone="neutral" dot={false} className="px-1.5 py-0 text-[10px]">
+                              inactive
+                            </StatusPill>
+                          )}
+                          {hasNew && (
+                            <StatusPill
+                              tone="warning"
+                              dot={false}
+                              className="px-1.5 py-0 text-[10px]"
+                              title={`${k.newClients} new client(s), ${k.newIps} new IP(s)`}
+                            >
+                              NEW
+                            </StatusPill>
+                          )}
+                        </div>
+                        {k.apiKeyMasked && (
+                          <span className="truncate font-mono text-[11px] text-text-muted">{k.apiKeyMasked}</span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                          <span className="font-medium text-text-main">{fmt(k.requests)}</span>
+                          <span className="text-[11px] text-text-muted">{pct}%</span>
+                        </div>
+                        <ShareBar pct={pct} />
+                      </div>
+
+                      <div className="flex flex-col items-end tabular-nums">
+                        <span className="font-semibold text-text-main">{fmtCost(k.cost)}</span>
+                        <span className="text-[11px] text-text-muted">{fmtCompact(k.totalTokens)}</span>
+                      </div>
+
+                      <div className="flex flex-col items-end tabular-nums">
+                        <span className="whitespace-nowrap text-text-main" title={k.lastUsed || ""}>
+                          {fmtTime(k.lastUsed)}
+                        </span>
+                        <span className="text-[11px] text-text-muted">
+                          {fmt(k.distinctIps)} IP · {fmt(k.distinctClients)} cli
+                        </span>
+                      </div>
+                    </SplitTableRow>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </SplitTableScroll>
+      }
+      inspector={
+        <KeyInspectorPane
+          keyRow={inspectedKey}
+          period={period}
+          activeKeyFilter={activeKeyFilter}
+          onFilterRequests={onFilterRequests}
+          onToggleKeyFilter={onToggleKeyFilter}
+        />
+      }
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[11px] text-text-muted">
+          <span>
+            IP is resolved by the server; App / OS / UA are client-reported. NEW = first seen in last {data?.newWindowHours || 48}h.
+          </span>
+          <span className="font-medium tabular-nums text-text-main">
+            {keys.length} keys · {fmt(keys.reduce((s, k) => s + k.requests, 0))} req · {fmtCost(totalCost)}
+          </span>
+        </div>
+      }
+    />
+  );
+}
+
+function LatestRequestInspector({ row, onFilter }) {
+  if (!row) {
+    return (
+      <InspectorPane maxHeightClass="max-h-[400px]" className="items-center justify-center text-center text-text-muted">
+        Select a request row to inspect client attribution, IP provenance, and token counts.
+      </InspectorPane>
+    );
+  }
+
+  return (
+    <InspectorPane maxHeightClass="max-h-[400px]">
+      <InspectorHeader
+        title={row.model || "—"}
+        subtitle={`${row.provider || "—"}${row.endpoint ? ` · ${row.endpoint}` : ""}`}
+        monoTitle
+        right={
+          row.isNewClient ? (
+            <StatusPill tone="warning" dot={false}>NEW client</StatusPill>
+          ) : (
+            <span className="text-[13px] font-semibold tabular-nums text-text-main">{fmtCost(row.cost)}</span>
+          )
+        }
+      />
+
+      <InspectorSection>
+        <InspectorKV label="Timestamp" value={row.timestamp ? new Date(row.timestamp).toLocaleString() : "—"} />
+        <InspectorKV
+          label="API key"
+          value={row.keyName || "—"}
+          title={row.apiKeyMasked ? `${row.keyName} (${row.apiKeyMasked})` : row.keyName}
+        />
+        {row.apiKeyMasked && <InspectorKV label="Key prefix" value={row.apiKeyMasked} mono />}
+        <InspectorKV
+          label="Client IP"
+          value={row.ip || "—"}
+          mono
+          title={row.forwarded ? `forwarded: ${JSON.stringify(row.forwarded)}` : undefined}
+        />
+        {row.ipSource && <InspectorKV label="IP source" value={row.ipSource} mono />}
+        <InspectorKV label="Client hash" value={row.clientHash ? row.clientHash.slice(0, 16) : "—"} mono />
+        <InspectorKV
+          label="App / platform"
+          value={<ClientLabelText {...row} />}
+          title={row.userAgent || undefined}
+        />
+        {row.userAgent && <InspectorKV label="User-Agent" value={row.userAgent} mono />}
+        <InspectorKV label="Cost" value={fmtCost(row.cost)} />
+      </InspectorSection>
+
+      <TokenRatioBar
+        prompt={row.promptTokens || 0}
+        cached={0}
+        output={row.completionTokens || 0}
+        formatNum={fmt}
+      />
+
+      <div className="flex flex-wrap gap-1.5">
+        {row.keyRef && (
+          <FilterPillChip onClick={() => onFilter({ keyRef: row.keyRef })} className="h-7 px-2.5 text-[11px]">
+            Filter by key
+          </FilterPillChip>
+        )}
+        {row.ip && (
+          <FilterPillChip onClick={() => onFilter({ ip: row.ip })} className="h-7 px-2.5 text-[11px]">
+            Filter by IP
+          </FilterPillChip>
+        )}
+        {row.clientHash && (
+          <FilterPillChip onClick={() => onFilter({ clientHash: row.clientHash })} className="h-7 px-2.5 text-[11px]">
+            Filter by client
+          </FilterPillChip>
+        )}
+      </div>
+    </InspectorPane>
+  );
+}
+
+function LatestRequestsCard({ keys, filters, setFilters, period }) {
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
+  const [pageSize, setPageSize] = useState(20);
   const [draft, setDraft] = useState({ ip: filters.ip || "", clientHash: filters.clientHash || "" });
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [selectedId, setSelectedId] = useState(null);
 
   const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize), period });
   if (filters.keyRef) params.set("keyRef", filters.keyRef);
@@ -261,109 +493,189 @@ function RequestsTable({ keys, filters, setFilters, period }) {
   const rows = result.rows;
   const pagination = { page, pageSize, totalItems: result.totalItems };
 
-  const applyDraft = () => setFilters({ ...filters, ip: draft.ip.trim() || null, clientHash: draft.clientHash.trim().toLowerCase() || null });
-  const hasFilter = filters.keyRef || filters.ip || filters.clientHash;
+  const applyDraft = (nextDraft = draft) => {
+    setFilters({
+      ...filters,
+      ip: nextDraft.ip.trim() || null,
+      clientHash: nextDraft.clientHash.trim().toLowerCase() || null,
+    });
+  };
+
+  const activeCount = [filters.keyRef, filters.ip, filters.clientHash].filter(Boolean).length;
+  const selectedRow = rows.find((r) => r.id === selectedId) || rows[0] || null;
+  const keyOptions = keys.map((k) => ({
+    value: k.keyRef,
+    label: k.apiKeyMasked ? `${k.keyName} (${k.apiKeyMasked})` : k.keyName,
+  }));
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <Card padding="md">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="flex min-w-0 flex-col gap-2">
-            <label htmlFor="ak-key-filter" className="text-sm font-medium text-text-main">API key</label>
-            <select
+    <SplitTableCard
+      loadingDim={loading && rows.length > 0}
+      inspectorOpen={inspectorOpen}
+      toolbar={
+        <>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-2 text-sm font-semibold text-text-main">
+              Latest requests
+              <CountPill>{fmt(pagination.totalItems)}</CountPill>
+            </span>
+            <FilterPillSelect
               id="ak-key-filter"
+              label="API key"
+              allLabel="All keys"
               value={filters.keyRef || ""}
-              onChange={(e) => setFilters({ ...filters, keyRef: e.target.value || null })}
-              className={cn(inputCls, "cursor-pointer")}
-              style={{ colorScheme: "auto" }}
-            >
-              <option value="">All keys</option>
-              {keys.map((k) => <option key={k.keyRef} value={k.keyRef}>{k.keyName}{k.apiKeyMasked ? ` (${k.apiKeyMasked})` : ""}</option>)}
-            </select>
-          </div>
-          <div className="flex min-w-0 flex-col gap-2">
-            <label htmlFor="ak-ip-filter" className="text-sm font-medium text-text-main">Client IP</label>
-            <input id="ak-ip-filter" value={draft.ip} onChange={(e) => setDraft({ ...draft, ip: e.target.value })} onKeyDown={(e) => e.key === "Enter" && applyDraft()} onBlur={applyDraft} placeholder="e.g. 203.0.113.7" className={inputCls} />
-          </div>
-          <div className="flex min-w-0 flex-col gap-2">
-            <label htmlFor="ak-hash-filter" className="text-sm font-medium text-text-main">Client hash</label>
-            <input id="ak-hash-filter" value={draft.clientHash} onChange={(e) => setDraft({ ...draft, clientHash: e.target.value })} onKeyDown={(e) => e.key === "Enter" && applyDraft()} onBlur={applyDraft} placeholder="16 hex chars" className={cn(inputCls, "font-mono")} />
-          </div>
-          <div className="flex min-w-0 flex-col gap-2">
-            <span className="hidden text-sm font-medium opacity-0 lg:block" aria-hidden="true">Clear</span>
-            <Button variant="ghost" className="w-full" disabled={!hasFilter} onClick={() => setFilters({ keyRef: null, ip: null, clientHash: null })}>Clear Filters</Button>
-          </div>
-        </div>
-      </Card>
-
-      <Card padding="none">
-        <div className="border-b border-black/5 px-4 py-3 text-sm font-semibold text-text-main dark:border-white/5">Latest requests</div>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[1100px]">
-            <thead>
-              <tr className="border-b border-black/5 dark:border-white/5">
-                <th className={th}>Time</th>
-                <th className={th}>API key</th>
-                <th className={th}>IP</th>
-                <th className={th}>Client</th>
-                <th className={th}>App / UA (client-reported)</th>
-                <th className={th}>Model</th>
-                <th className={cn(th, "text-right")}>In / Out</th>
-                <th className={cn(th, "text-right")}>Cost</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading && rows.length === 0 ? (
-                <tr><td colSpan="8" className="p-8 text-center text-sm text-text-muted">Loading…</td></tr>
-              ) : rows.length === 0 ? (
-                <tr><td colSpan="8" className="p-8 text-center text-sm text-text-muted">No requests match</td></tr>
-              ) : rows.map((r) => (
-                <tr key={r.id} className={cn("border-b border-black/5 last:border-b-0 dark:border-white/5", r.isNewClient && "bg-yellow-500/5")}>
-                  <td className={cn(td, "whitespace-nowrap text-text-muted")}>{new Date(r.timestamp).toLocaleString()}</td>
-                  <td className={td}>
-                    <button type="button" className="flex min-w-0 flex-col text-left hover:underline" onClick={() => setFilters({ ...filters, keyRef: r.keyRef })}>
-                      <span className="truncate max-w-[160px]">{r.keyName}</span>
-                      {r.apiKeyMasked && <span className="font-mono text-xs text-text-muted">{r.apiKeyMasked}</span>}
-                    </button>
-                  </td>
-                  <td className={td} title={r.forwarded ? `forwarded: ${JSON.stringify(r.forwarded)}${r.ipSource ? ` · via ${r.ipSource}` : ""}` : (r.ipSource ? `via ${r.ipSource}` : "")}>
-                    <IpChip ip={r.ip} onClick={() => setFilters({ ...filters, ip: r.ip })} />
-                  </td>
-                  <td className={td}>
-                    <span className="flex items-center gap-2">
-                      <HashChip hash={r.clientHash} onClick={() => setFilters({ ...filters, clientHash: r.clientHash })} />
-                      {r.isNewClient && <NewBadge title="Client first seen for this key within the NEW window" />}
-                    </span>
-                  </td>
-                  <td className={cn(td, "max-w-[240px]")}><ClientLabel {...r} /></td>
-                  <td className={cn(td, "max-w-[200px] truncate font-mono text-xs")} title={`${r.provider}/${r.model} · ${r.endpoint || ""}`}>{r.model}</td>
-                  <td className={cn(td, "whitespace-nowrap text-right font-mono text-xs")}>{fmt(r.promptTokens)} / {fmt(r.completionTokens)}</td>
-                  <td className={cn(td, "text-right font-mono text-xs")}>{fmtCost(r.cost)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {rows.length > 0 && (
-          <div className="border-t border-black/5 dark:border-white/5">
-            <Pagination
-              currentPage={pagination.page}
-              pageSize={pagination.pageSize}
-              totalItems={pagination.totalItems}
-              onPageChange={setPage}
-              onPageSizeChange={(size) => { setPageSize(size); setPage(1); }}
+              options={keyOptions}
+              onChange={(v) => setFilters({ ...filters, keyRef: v || null })}
+            />
+            <FilterPillInput
+              id="ak-ip-filter"
+              value={draft.ip}
+              onChange={(v) => {
+                const next = { ...draft, ip: v };
+                setDraft(next);
+                if (!v) applyDraft(next);
+              }}
+              onKeyDown={(e) => e.key === "Enter" && applyDraft()}
+              onBlur={() => applyDraft()}
+              placeholder="Client IP…"
+              className="w-[150px]"
+            />
+            <FilterPillInput
+              id="ak-hash-filter"
+              value={draft.clientHash}
+              onChange={(v) => {
+                const next = { ...draft, clientHash: v };
+                setDraft(next);
+                if (!v) applyDraft(next);
+              }}
+              onKeyDown={(e) => e.key === "Enter" && applyDraft()}
+              onBlur={() => applyDraft()}
+              placeholder="Client hash…"
+              className="w-[155px]"
+              inputClassName="font-mono"
             />
           </div>
-        )}
-      </Card>
-    </div>
+
+          <div className="flex items-center gap-2">
+            {activeCount > 0 && (
+              <FilterPillChip
+                onClick={() => setFilters({ keyRef: null, ip: null, clientHash: null })}
+                icon="close"
+              >
+                Clear {activeCount}
+              </FilterPillChip>
+            )}
+            <FilterPillChip
+              active={inspectorOpen}
+              onClick={() => setInspectorOpen((o) => !o)}
+              icon="dock_to_right"
+            >
+              Inspector
+            </FilterPillChip>
+          </div>
+        </>
+      }
+      list={
+        <SplitTableScroll maxHeightClass="max-h-[400px]">
+          <div className="min-w-[540px]">
+            <SplitTableHeader className={LATEST_GRID}>
+              <span>API key · time</span>
+              <span>Client · IP</span>
+              <span>Model · app</span>
+              <span className="text-right">In / Out</span>
+              <span className="text-right">Cost</span>
+            </SplitTableHeader>
+
+            {loading && rows.length === 0 ? (
+              <EmptyState loading message="Loading requests…" />
+            ) : rows.length === 0 ? (
+              <EmptyState message="No requests match these filters." />
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {rows.map((r) => (
+                  <SplitTableRow
+                    key={r.id}
+                    selected={selectedRow?.id === r.id}
+                    onClick={() => {
+                      setSelectedId(r.id);
+                      if (!inspectorOpen) setInspectorOpen(true);
+                    }}
+                    className={cn(LATEST_GRID, r.isNewClient && "bg-amber-500/[0.04]")}
+                  >
+                    <div className="flex min-w-0 flex-col">
+                      <span className="truncate font-medium text-text-main" title={r.apiKeyMasked ? `${r.keyName} · ${r.apiKeyMasked}` : r.keyName}>
+                        {r.keyName || "—"}
+                      </span>
+                      <span className="truncate font-mono text-[10.5px] tabular-nums text-text-muted" title={r.timestamp ? new Date(r.timestamp).toLocaleString() : undefined}>
+                        {fmtShortTime(r.timestamp)}
+                      </span>
+                    </div>
+
+                    <div className="flex min-w-0 flex-col">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-mono text-[11.5px] text-brand-700 dark:text-brand-300">
+                          {r.clientHash ? r.clientHash.slice(0, 10) : "—"}
+                        </span>
+                        {r.isNewClient && (
+                          <StatusPill tone="warning" dot={false} className="px-1.5 py-0 text-[9.5px]">
+                            NEW
+                          </StatusPill>
+                        )}
+                      </div>
+                      <span className="truncate font-mono text-[11px] text-text-muted">
+                        {r.ip || "unverified"}
+                      </span>
+                    </div>
+
+                    <div className="flex min-w-0 flex-col">
+                      <span className="truncate font-mono text-[12px] font-medium text-text-main" title={`${r.provider}/${r.model}`}>
+                        {r.model || "—"}
+                      </span>
+                      <span className="truncate text-[11px] text-text-muted" title={r.userAgent || ""}>
+                        <ClientLabelText {...r} />
+                      </span>
+                    </div>
+
+                    <div className="text-right font-mono text-[11.5px] tabular-nums text-text-muted">
+                      {fmtCompact(r.promptTokens)} / {fmtCompact(r.completionTokens)}
+                    </div>
+
+                    <div className="text-right font-semibold tabular-nums text-text-main">
+                      {fmtCost(r.cost)}
+                    </div>
+                  </SplitTableRow>
+                ))}
+              </div>
+            )}
+          </div>
+        </SplitTableScroll>
+      }
+      inspector={
+        <LatestRequestInspector
+          row={selectedRow}
+          onFilter={(patch) => setFilters({ ...filters, ...patch })}
+        />
+      }
+      footer={
+        rows.length > 0 && (
+          <Pagination
+            currentPage={pagination.page}
+            pageSize={pagination.pageSize}
+            totalItems={pagination.totalItems}
+            onPageChange={setPage}
+            onPageSizeChange={(size) => { setPageSize(size); setPage(1); }}
+            className="px-4 py-2.5"
+          />
+        )
+      }
+    />
   );
 }
 
 export default function ApiKeysTab() {
   const [period, setPeriod] = useState("7d");
   const [summary, setSummary] = useState(null);
-  const [selectedRef, setSelectedRef] = useState(null);
+  const [inspectedRef, setInspectedRef] = useState(null);
   const [filters, setFilters] = useState({ keyRef: null, ip: null, clientHash: null });
 
   useEffect(() => {
@@ -375,25 +687,31 @@ export default function ApiKeysTab() {
     return () => { cancelled = true; };
   }, [period]);
 
-  const selectKey = (ref) => {
-    setSelectedRef(ref);
-    setFilters({ keyRef: ref, ip: null, clientHash: null });
+  const handleToggleKeyFilter = (keyRef) => {
+    setFilters((prev) => ({
+      keyRef: prev.keyRef === keyRef ? null : keyRef,
+      ip: null,
+      clientHash: null,
+    }));
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
+    <div className="flex min-w-0 flex-col gap-5">
       <div className="flex justify-end">
         <SegmentedControl options={PERIODS} value={period} onChange={setPeriod} size="sm" className="w-full sm:w-auto" />
       </div>
-      <KeysTable data={summary} selectedRef={selectedRef} onSelect={selectKey} />
-      {selectedRef && (
-        <KeyClients
-          keyRef={selectedRef}
-          period={period}
-          onFilter={(f) => setFilters({ keyRef: selectedRef, ip: null, clientHash: null, ...f })}
-        />
-      )}
-      <RequestsTable
+
+      <KeysSplitCard
+        data={summary}
+        period={period}
+        selectedRef={inspectedRef}
+        activeKeyFilter={filters.keyRef}
+        onInspect={setInspectedRef}
+        onFilterRequests={(next) => setFilters({ keyRef: null, ip: null, clientHash: null, ...next })}
+        onToggleKeyFilter={handleToggleKeyFilter}
+      />
+
+      <LatestRequestsCard
         key={`${period}|${filters.keyRef || ""}|${filters.ip || ""}|${filters.clientHash || ""}`}
         keys={summary?.keys || []}
         filters={filters}

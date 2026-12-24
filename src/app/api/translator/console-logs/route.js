@@ -3,9 +3,29 @@ import { clearConsoleLogs, getConsoleLogs, initConsoleLogCapture } from "@/lib/c
 
 initConsoleLogCapture();
 
-export async function GET() {
+export async function GET(request) {
   try {
     const logs = getConsoleLogs();
+    const { searchParams } = new URL(request.url);
+
+    if (searchParams.get("download") === "1") {
+      const format = searchParams.get("format") === "jsonl" ? "jsonl" : "log";
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const filename = `9router-console-${stamp}.${format}`;
+      const body =
+        format === "jsonl"
+          ? logs.map((e) => JSON.stringify(e)).join("\n")
+          : logs.map((e) => e.line).join("\n");
+
+      return new Response(body, {
+        headers: {
+          "Content-Type": format === "jsonl" ? "application/x-ndjson; charset=utf-8" : "text/plain; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${filename}"`,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     return NextResponse.json({ success: true, logs });
   } catch (error) {
     console.error("Error getting console logs:", error);

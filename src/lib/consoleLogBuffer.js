@@ -6,6 +6,7 @@ const consoleLevels = ["log", "info", "warn", "error", "debug"];
 if (!global._consoleLogBufferState) {
   global._consoleLogBufferState = {
     logs: [],
+    nextId: 1,
     patched: false,
     originals: {},
     emitter: new EventEmitter(),
@@ -15,11 +16,12 @@ if (!global._consoleLogBufferState) {
 
 const state = global._consoleLogBufferState;
 
-// Ensure emitter exists (handles hot reload with stale global)
+// Ensure fields exist (handles hot reload with stale global)
 if (!state.emitter) {
   state.emitter = new EventEmitter();
   state.emitter.setMaxListeners(50);
 }
+if (!Number.isFinite(state.nextId)) state.nextId = (state.logs?.length || 0) + 1;
 
 if (!state.pendingLines) state.pendingLines = [];
 if (!state.flushTimer) state.flushTimer = null;
@@ -63,7 +65,12 @@ function formatArg(arg) {
 }
 
 function appendLine(line, level) {
-  const entry = { line, level };
+  const entry = {
+    id: state.nextId++,
+    ts: Date.now(),
+    line,
+    level,
+  };
   state.logs.push(entry);
   const maxLines = CONSOLE_LOG_CONFIG.maxLines;
   if (state.logs.length > maxLines) {

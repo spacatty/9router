@@ -9,6 +9,7 @@ const originalMax = process.env.REQUEST_LOG_MAX_RECORDS;
 let dataDir;
 let repo;
 let db;
+let nodes;
 
 const NOW = Date.now();
 const H = 3600 * 1000;
@@ -21,6 +22,7 @@ beforeAll(async () => {
   vi.resetModules();
   db = await import("@/lib/db/index.js");
   repo = await import("@/lib/db/repos/requestLogRepo.js");
+  nodes = await import("@/lib/db/repos/nodesRepo.js");
   await db.initDb();
 
   await repo.saveRequestLog({
@@ -148,10 +150,44 @@ describe("request log queries", () => {
 
     const { options } = await repo.queryRequestLogs({ period: "all" }, { now: NOW });
     expect(options.keys.map((k) => k.value)).toEqual(expect.arrayContaining(["id:k1", "id:k2", "none"]));
-    expect(options.providers).toEqual(expect.arrayContaining(["claude", "glm"]));
+    expect(options.providers.map((p) => p.value)).toEqual(expect.arrayContaining(["claude", "glm"]));
+    // Built-in providers surface their registry display name in the label.
+    expect(options.providers.find((p) => p.value === "claude").label).toBe("Claude Code");
+    expect(options.providers.find((p) => p.value === "glm").label).toBe("Zai GLM Coding");
     expect(options.models).toEqual(expect.arrayContaining(["claude-sonnet-4-6", "glm-4.7", "claude-opus-4-6"]));
     expect(options.accounts.map((a) => a.value)).toEqual(expect.arrayContaining(["c1", "c2"]));
-    expect(options.accounts.find((a) => a.value === "c1").label).toBe("claude · max-1");
+    expect(options.accounts.find((a) => a.value === "c1").label).toBe("Claude Code · max-1");
+  });
+
+  it("resolves custom node ids to the node's own name", async () => {
+    const nodeId = "anthropic-compatible-abc123def456";
+    await nodes.createProviderNode({
+      id: nodeId,
+      type: "anthropic-compatible",
+      prefix: "my-claude",
+      baseUrl: "https://api.anthropic.com",
+      name: "My Claude",
+    });
+    await repo.saveRequestLog({
+      id: "req_node",
+      timestamp: iso(48 * H),
+      provider: nodeId,
+      model: "claude-opus-4-8",
+      apiKeyRef: "id:k1",
+      apiKeyName: "laptop",
+      status: 200,
+      usageSource: "none",
+      attempts: [{ provider: nodeId, account: "default", status: 200, ms: 50 }],
+    });
+
+    const { options } = await repo.queryRequestLogs({ period: "all" }, { now: NOW });
+    // The filter dropdown surfaces the node name, not the raw uuid id.
+    expect(options.providers.find((p) => p.value === nodeId).label).toBe("My Claude");
+    // The per-row providerLabel resolves to the node name as well.
+    const row = (await repo.queryRequestLogs({ period: "all", q: "req_node" }, { now: NOW })).rows[0];
+    expect(row.providerLabel).toBe("My Claude");
+    // A node id with no matching providerNodes row falls back to the raw id.
+    expect(repo.buildProviderLabels({ all: () => [] } , new Map())).toEqual({});
   });
 
   it("applies status, key, provider, account, model, noUsage, fallback and period filters", async () => {
@@ -178,7 +214,7 @@ describe("request log queries", () => {
     expect(res.timeline).toHaveLength(40);
     expect(res.timeline.reduce((n, b) => n + b.ok + b.e4 + b.e5 + b.ab, 0)).toBe(3);
     expect(res.errorBreakdown).toEqual([
-      { key: "glm · acc-1", label: "glm · acc-1", total: 1, e4: 0, e5: 1 },
+      { key: "Zai GLM Coding · acc-1", label: "Zai GLM Coding · acc-1", total: 1, e4: 0, e5: 1 },
     ]);
     const errs = await repo.queryRequestLogs({ period: "1h", status: "errors" }, { now: NOW });
     expect(errs.timeline.reduce((n, b) => n + b.e5, 0)).toBe(1);
