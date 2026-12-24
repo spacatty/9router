@@ -8,51 +8,83 @@ const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 const DEFAULT_MAX_JSON_SIZE = 5 * 1024;
 const CONFIG_CACHE_TTL_MS = 5000;
 
-let cachedConfig = null;
-let cachedConfigTs = 0;
+const configCacheByDb = new WeakMap();
+let lastConfig = { db: null, config: null, ts: 0 };
+
+export function invalidateObservabilityConfigCache(db) {
+  if (db) configCacheByDb.delete(db);
+  if (!db || lastConfig.db === db) lastConfig = { db: null, config: null, ts: 0 };
+}
+
+export function isObservabilityEnabledSync() {
+  const envRequestLogs = process.env.ENABLE_REQUEST_LOGS;
+  if (envRequestLogs !== undefined) {
+    return envRequestLogs.toLowerCase() === "true";
+  }
+  const activeDb = global._dbAdapter?.instance || null;
+  if (
+    lastConfig.config &&
+    (Date.now() - lastConfig.ts) < CONFIG_CACHE_TTL_MS &&
+    (!activeDb || lastConfig.db === activeDb)
+  ) {
+    return lastConfig.config.enabled;
+  }
+  return true;
+}
 
 async function getObservabilityConfig() {
-  if (cachedConfig && (Date.now() - cachedConfigTs) < CONFIG_CACHE_TTL_MS) return cachedConfig;
+  const now = Date.now();
+  let db = null;
   try {
+    db = await getAdapter();
+    const cached = configCacheByDb.get(db);
+    if (cached && (now - cached.ts) < CONFIG_CACHE_TTL_MS) {
+      lastConfig = { db, config: cached.config, ts: cached.ts };
+      return cached.config;
+    }
     const { getSettings } = await import("./settingsRepo.js");
     const settings = await getSettings();
     const envRequestLogs = process.env.ENABLE_REQUEST_LOGS;
+    let config;
     if (envRequestLogs !== undefined) {
       const enabled = envRequestLogs.toLowerCase() === "true";
-      cachedConfig = {
+      config = {
         enabled,
         maxRecords: settings.observabilityMaxRecords || parseInt(process.env.OBSERVABILITY_MAX_RECORDS || String(DEFAULT_MAX_RECORDS), 10),
         batchSize: settings.observabilityBatchSize || parseInt(process.env.OBSERVABILITY_BATCH_SIZE || String(DEFAULT_BATCH_SIZE), 10),
         flushIntervalMs: settings.observabilityFlushIntervalMs || parseInt(process.env.OBSERVABILITY_FLUSH_INTERVAL_MS || String(DEFAULT_FLUSH_INTERVAL_MS), 10),
         maxJsonSize: (settings.observabilityMaxJsonSize || parseInt(process.env.OBSERVABILITY_MAX_JSON_SIZE || "5", 10)) * 1024,
       };
-      cachedConfigTs = Date.now();
-      return cachedConfig;
-    }
-    const envFallback = process.env.OBSERVABILITY_ENABLED !== "false";
-    const uiFlag = typeof settings.enableObservability === "boolean";
-    const enabled = uiFlag
-      ? settings.enableObservability
-      : envFallback;
+    } else {
+      const envFallback = process.env.OBSERVABILITY_ENABLED !== "false";
+      const uiFlag = typeof settings.enableObservability === "boolean";
+      const enabled = uiFlag ? settings.enableObservability : envFallback;
 
-    cachedConfig = {
-      enabled,
-      maxRecords: settings.observabilityMaxRecords || parseInt(process.env.OBSERVABILITY_MAX_RECORDS || String(DEFAULT_MAX_RECORDS), 10),
-      batchSize: settings.observabilityBatchSize || parseInt(process.env.OBSERVABILITY_BATCH_SIZE || String(DEFAULT_BATCH_SIZE), 10),
-      flushIntervalMs: settings.observabilityFlushIntervalMs || parseInt(process.env.OBSERVABILITY_FLUSH_INTERVAL_MS || String(DEFAULT_FLUSH_INTERVAL_MS), 10),
-      maxJsonSize: (settings.observabilityMaxJsonSize || parseInt(process.env.OBSERVABILITY_MAX_JSON_SIZE || "5", 10)) * 1024,
-    };
+      config = {
+        enabled,
+        maxRecords: settings.observabilityMaxRecords || parseInt(process.env.OBSERVABILITY_MAX_RECORDS || String(DEFAULT_MAX_RECORDS), 10),
+        batchSize: settings.observabilityBatchSize || parseInt(process.env.OBSERVABILITY_BATCH_SIZE || String(DEFAULT_BATCH_SIZE), 10),
+        flushIntervalMs: settings.observabilityFlushIntervalMs || parseInt(process.env.OBSERVABILITY_FLUSH_INTERVAL_MS || String(DEFAULT_FLUSH_INTERVAL_MS), 10),
+        maxJsonSize: (settings.observabilityMaxJsonSize || parseInt(process.env.OBSERVABILITY_MAX_JSON_SIZE || "5", 10)) * 1024,
+      };
+    }
+    const ts = Date.now();
+    configCacheByDb.set(db, { config, ts });
+    lastConfig = { db, config, ts };
+    return config;
   } catch {
-    cachedConfig = {
+    const config = {
       enabled: false,
       maxRecords: DEFAULT_MAX_RECORDS,
       batchSize: DEFAULT_BATCH_SIZE,
       flushIntervalMs: DEFAULT_FLUSH_INTERVAL_MS,
       maxJsonSize: DEFAULT_MAX_JSON_SIZE,
     };
+    const ts = Date.now();
+    if (db) configCacheByDb.set(db, { config, ts });
+    lastConfig = { db, config, ts };
+    return config;
   }
-  cachedConfigTs = Date.now();
-  return cachedConfig;
 }
 
 let writeBuffer = [];
@@ -79,8 +111,19 @@ function generateDetailId(model) {
 }
 
 function truncateField(obj, maxSize) {
+  if (!obj) return {};
+  if (typeof obj === "string") {
+    const str = JSON.stringify(obj);
+    if (str.length > maxSize) {
+      return { _truncated: true, _originalSize: str.length, _preview: str.substring(0, 200) };
+    }
+    return obj;
+  }
+  if (typeof obj === "object" && !Array.isArray(obj) && Object.keys(obj).length === 0) {
+    return {};
+  }
   let redacted = false;
-  const str = JSON.stringify(obj || {}, function (key, value) {
+  const str = JSON.stringify(obj, function (key, value) {
     const safe = redactReasoning.call(this, key, value);
     if (safe !== value) redacted = true;
     return safe;
@@ -88,7 +131,7 @@ function truncateField(obj, maxSize) {
   if (str.length > maxSize) {
     return { _truncated: true, _originalSize: str.length, _preview: str.substring(0, 200) };
   }
-  return redacted ? JSON.parse(str) : obj || {};
+  return redacted ? JSON.parse(str) : obj;
 }
 
 async function flushToDatabase() {

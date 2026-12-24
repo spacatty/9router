@@ -53,7 +53,7 @@ export function stripContinuityFields(body) {
  * @param {object} options.credentials - Provider credentials
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
  */
-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, requestLog }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, skipBypassCheck = false, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, requestLog }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -69,8 +69,10 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   const sourceFormat = sourceFormatOverride || detectFormat(body);
 
   // Check for bypass patterns (warmup, skip, cc naming)
-  const bypassResponse = handleBypassRequest(body, model, userAgent, ccFilterNaming);
-  if (bypassResponse) return bypassResponse;
+  if (!skipBypassCheck) {
+    const bypassResponse = handleBypassRequest(body, model, userAgent, ccFilterNaming);
+    if (bypassResponse) return bypassResponse;
+  }
 
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
   const modelTargetFormat = getModelTargetFormat(alias, model);
@@ -147,8 +149,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   // DeepSeek-TUI: interactive TUI panel sends stream:true and needs SSE.
   // Non-interactive mode (-p flag) sends without stream and can't parse SSE.
   // Only force non-streaming when client didn't explicitly request it.
-  const detectedTool = detectClientTool(clientRawRequest?.headers || {}, body);
-  if (detectedTool === "deepseek-tui" && body.stream !== true) stream = false;
+  const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
+  if (clientTool === "deepseek-tui" && body.stream !== true) stream = false;
 
   // Check client Accept header preference for non-streaming requests
   // This fixes AI SDK compatibility where clients send Accept: application/json
@@ -166,7 +168,6 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
 
   // Native passthrough: CLI tool and provider are the same ecosystem
   // Skip all translation/normalization — only model and Bearer are swapped
-  const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
   const passthrough = isNativePassthrough(clientTool, provider);
 
   // Expose raw client headers to translators/executors for session-id resolution
@@ -434,7 +435,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   }
 
   // Execute request
-  let providerResponse, providerUrl, providerHeaders, finalBody;
+  let providerResponse, providerUrl, providerHeaders, finalBody, bodyBytes = 0;
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
@@ -458,6 +459,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     providerUrl = result.url;
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
+    bodyBytes = result.bodyBytes || 0;
     providerResponseFormat = result.responseFormat || targetFormat;
     const renamedToolNames = takeRenamedToolNames(translatedBody);
     if (renamedToolNames?.size) {
@@ -497,8 +499,13 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
   }
 
-  // Handle 401/403 - try token refresh (skip for noAuth providers)
-  if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+  // Handle 401/403 - try token refresh (skip for noAuth providers or non-refreshable credentials)
+  const canRefreshCredentials = Boolean(
+    credentials?.refreshToken ||
+    provider === "github" ||
+    ((provider === "vertex" || provider === "vertex-partner") && typeof credentials?.apiKey === "string" && credentials.apiKey.trimStart().startsWith("{"))
+  );
+  if (!executor.noAuth && canRefreshCredentials && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
       // providers (xAI/grok-cli) issue a new RT on every refresh; without this,
@@ -538,6 +545,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
             providerResponse = retryResult.response;
             providerUrl = retryResult.url;
             providerResponseFormat = retryResult.responseFormat || targetFormat;
+            if (retryResult.bodyBytes) bodyBytes = retryResult.bodyBytes;
           }
         } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
       } else {
@@ -591,7 +599,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   const upstreamRequestId = extractUpstreamRequestId(providerResponse.headers);
   const retryAfter = getUpstreamHeader(providerResponse.headers, "retry-after");
   attempt?.markUpstream({ status: providerResponse.status, upstreamRequestId, retryAfter });
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, requestLogAttempt: attempt, upstreamRequestId, retryAfter };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestBodyBytes: bodyBytes, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, requestLogAttempt: attempt, upstreamRequestId, retryAfter };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   pending?.touch();
 

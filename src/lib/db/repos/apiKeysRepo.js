@@ -4,6 +4,34 @@ import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAcce
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
 import { isKeyExpired, limitPeriodBounds } from "@/shared/utils/keyLimits.js";
 
+const CACHE_TTL_MS = 5000;
+const MAX_CACHE_ENTRIES = 500;
+const keyCacheByDb = new WeakMap();
+
+function getDbCache(db) {
+  let cache = keyCacheByDb.get(db);
+  if (!cache) {
+    cache = new Map();
+    keyCacheByDb.set(db, cache);
+  }
+  return cache;
+}
+
+export function invalidateApiKeysCache(db) {
+  if (db) keyCacheByDb.delete(db);
+}
+
+function cloneApiKey(record) {
+  if (!record) return null;
+  return {
+    ...record,
+    access: record.access
+      ? { restricted: record.access.restricted, allow: [...(record.access.allow || [])] }
+      : record.access,
+    limit: record.limit ? { ...record.limit } : null,
+  };
+}
+
 function limitFromColumns(row) {
   if (!row.limitType || !(row.limitValue > 0)) return null;
   return { type: row.limitType, value: row.limitValue, reset: row.limitReset || "never" };
@@ -45,8 +73,24 @@ export async function getApiKeyById(id) {
 export async function getApiKeyByKey(key) {
   if (!key) return null;
   const db = await getAdapter();
+  const cache = getDbCache(db);
+  const now = Date.now();
+  const cached = cache.get(key);
+  if (cached && cached.expiresAt > now) {
+    cache.delete(key);
+    cache.set(key, cached);
+    return cloneApiKey(cached.value);
+  }
+  if (cached) cache.delete(key);
+
   const row = db.get(`SELECT * FROM apiKeys WHERE key = ?`, [key]);
-  return rowToKey(row);
+  const parsed = rowToKey(row);
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { value: parsed, expiresAt: now + CACHE_TTL_MS });
+  return cloneApiKey(parsed);
 }
 
 export async function createApiKey(name, machineId, limits = {}) {
@@ -72,6 +116,7 @@ export async function createApiKey(name, machineId, limits = {}) {
     [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, apiKey.note,
       ...limitToColumns(apiKey.limit), apiKey.expiresAt]
   );
+  invalidateApiKeysCache(db);
   return apiKey;
 }
 
@@ -90,20 +135,22 @@ export async function updateApiKey(id, data) {
     );
     result = rowToKey(db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]));
   });
+  invalidateApiKeysCache(db);
   return result;
 }
 
 export async function deleteApiKey(id) {
   const db = await getAdapter();
   const res = db.run(`DELETE FROM apiKeys WHERE id = ?`, [id]);
+  invalidateApiKeysCache(db);
   return (res?.changes ?? 0) > 0;
 }
 
 export async function validateApiKey(key) {
-  const db = await getAdapter();
-  const row = db.get(`SELECT isActive, expiresAt FROM apiKeys WHERE key = ?`, [key]);
-  if (!row || isKeyExpired(row)) return false;
-  return row.isActive === 1 || row.isActive === true;
+  if (!key) return false;
+  const record = await getApiKeyByKey(key);
+  if (!record || isKeyExpired(record)) return false;
+  return record.isActive === true;
 }
 
 /** Spend of `key` in its limit's current reset period: { cost, tokens }. */

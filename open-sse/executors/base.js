@@ -4,6 +4,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dbg } from "../utils/debugLog.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
+import { takePreSerializedBody } from "../utils/claudeCloaking.js";
 
 /**
  * BaseExecutor - Base class for provider executors
@@ -106,11 +107,25 @@ export class BaseExecutor {
 
     // Merge default retry config with provider-specific config
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
+    const hasAlternativeAccounts = Number(credentials?.availableAccountCount) > 1;
 
     // Schedule retry via retryConfig[statusKey]. Returns true when caller should `urlIndex--; continue`
     // response (optional) lets a subclass hook compute a dynamic delay (e.g. antigravity Retry-After).
     const tryRetry = async (urlIndex, statusKey, reason, response = null) => {
-      const { attempts, delayMs } = resolveRetryEntry(retryConfig[statusKey]);
+      let { attempts, delayMs } = resolveRetryEntry(retryConfig[statusKey]);
+      // When other healthy accounts are available for failover, avoid burning 6-9s
+      // sleeping on one failing account before rotating:
+      // - 503/504: rotate immediately to another account
+      // - 502 / network error: allow at most 1 fast fresh-socket retry (no multi-second sleep)
+      if (hasAlternativeAccounts) {
+        if (statusKey === HTTP_STATUS.SERVICE_UNAVAILABLE || statusKey === HTTP_STATUS.GATEWAY_TIMEOUT) {
+          return false;
+        }
+        if (statusKey === HTTP_STATUS.BAD_GATEWAY) {
+          attempts = Math.min(attempts, 1);
+          delayMs = 0;
+        }
+      }
       if (attempts <= 0 || retryAttemptsByUrl[urlIndex] >= attempts) return false;
       // Hook: subclass may derive delay from the response (headers/body). null → skip retry, use fallback.
       let waitMs = delayMs;
@@ -121,7 +136,9 @@ export class BaseExecutor {
       }
       retryAttemptsByUrl[urlIndex]++;
       log?.debug?.("RETRY", `${reason} retry ${retryAttemptsByUrl[urlIndex]}/${attempts} after ${waitMs / 1000}s`);
-      await new Promise(resolve => setTimeout(resolve, waitMs));
+      if (waitMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      }
       return true;
     };
 
@@ -138,7 +155,7 @@ export class BaseExecutor {
       // already refused recently — same answer, zero upstream calls).
       if (this.beforeUpstreamFetch) {
         const local = await this.beforeUpstreamFetch(transformedBody, { model, body, stream, credentials, url });
-        if (local) return { response: local, url, headers, transformedBody };
+        if (local) return { response: local, url, headers, transformedBody, bodyBytes: 0 };
       }
 
       // Abort if upstream doesn't return response headers within connection timeout
@@ -150,7 +167,7 @@ export class BaseExecutor {
       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
 
       try {
-        const bodyStr = JSON.stringify(transformedBody);
+        const bodyStr = takePreSerializedBody(transformedBody) ?? JSON.stringify(transformedBody);
         const fetchT0 = Date.now();
         dbg("FETCH", `${this.provider.toUpperCase()} → ${url} | body=${bodyStr.length}B | connectTimeout=${timeoutMs}ms`);
         const effectiveProxyOptions = forceFreshSocketByUrl[urlIndex]
@@ -189,7 +206,7 @@ export class BaseExecutor {
           continue;
         }
 
-        return { response, url, headers, transformedBody };
+        return { response, url, headers, transformedBody, bodyBytes: bodyStr.length };
       } catch (error) {
         clearTimeout(connectTimer);
         const isConnectTimeout = connectCtrl.signal.aborted && mergedSignal.reason === connectCtrl.signal.reason;

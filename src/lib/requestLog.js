@@ -123,7 +123,7 @@ export function createRequestLogContext({ request = null, clientRawRequest = nul
       return ctx;
     },
 
-    async setApiKey(rawKey) {
+    async setApiKey(rawKey, resolvedRecord = undefined) {
       const key = typeof rawKey === "string" ? rawKey.trim() : "";
       if (!key) {
         entry.apiKeyId = null;
@@ -135,7 +135,9 @@ export function createRequestLogContext({ request = null, clientRawRequest = nul
       secrets.add(key);
       const masked = maskApiKey(key);
       try {
-        const record = await getApiKeyByKey(key);
+        const record = resolvedRecord !== undefined && key === rawKey
+          ? resolvedRecord
+          : await getApiKeyByKey(key);
         if (record) {
           entry.apiKeyId = record.id || null;
           entry.apiKeyName = record.name || masked;
@@ -277,6 +279,15 @@ export function createRequestLogContext({ request = null, clientRawRequest = nul
       const status = error
         ? 500
         : (Number.isFinite(Number(response?.status)) ? Number(response.status) : (entry.status || 500));
+
+      // If a 2xx attempt already finalized (non-streaming completion or fast-finishing
+      // stream / client disconnect), keep its exact duration/status/usage and avoid
+      // clobbering entry.durationMs or running a duplicate DB write.
+      const lastAttempt = entry.attempts.length > 0 ? entry.attempts[entry.attempts.length - 1] : null;
+      if (!error && lastAttempt?.finalized && status >= 200 && status < 300) {
+        return ctx.flush();
+      }
+
       entry.status = status;
       entry.durationMs = Date.now() - startedAt;
 

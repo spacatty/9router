@@ -374,6 +374,7 @@ export async function handleComboChat({
   comboLookup = null,
   capabilityRank = null,
   deferUnsupported = null,
+  requiredCapabilities = null,
   sessionId = null,
   smartPolicy = "smart",
   sessionSticky = true,
@@ -468,7 +469,7 @@ export async function handleComboChat({
   let rank = null;
   // Auto-switch: float models that satisfy the request's required capabilities to the front.
   if (autoSwitch) {
-    const required = detectRequiredCapabilities(body);
+    const required = requiredCapabilities ?? detectRequiredCapabilities(body);
     if (required.size > 0) {
       rank = capabilityRank || createCapabilityRanker(required, comboLookup);
       const reordered = reorderByCapabilities(rotatedModels, required, comboLookup, rank);
@@ -505,25 +506,29 @@ export async function handleComboChat({
       // otherwise be delivered as a successful empty answer with no failover.
       // Peek the stream for real content before committing to this candidate.
       if (result.ok) {
+        const isLastModel = i === attempts.length - 1;
+        // Skip stream peeking on the last (or sole) candidate: with no fallback left,
+        // holding back thinking/streaming tokens for up to 45s buys nothing.
         let peeked = null;
-        try {
-          peeked = await peekComboResponse(result, log);
-        } catch (peekErr) {
-          // peekStreamForContent is written not to throw; if reconstruction/Response
-          // construction ever does, result.body is already locked by getReader() and can no
-          // longer be streamed. Returning `result` would hand the client a locked, unreadable
-          // body. Degrade to a clean, valid (empty) SSE stream instead.
-          log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
-          return new Response("data: [DONE]\n\n", {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream" },
-          });
+        if (!isLastModel) {
+          try {
+            peeked = await peekComboResponse(result, log);
+          } catch (peekErr) {
+            // peekStreamForContent is written not to throw; if reconstruction/Response
+            // construction ever does, result.body is already locked by getReader() and can no
+            // longer be streamed. Returning `result` would hand the client a locked, unreadable
+            // body. Degrade to a clean, valid (empty) SSE stream instead.
+            log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
+            return new Response("data: [DONE]\n\n", {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          }
         }
 
         if (!peeked) {
-          // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
-          // JSON check still applies on a non-final seat.
-          const isLastModel = i === attempts.length - 1;
+          // Non-streaming (or non-SSE) response, or final candidate where stream peek
+          // was skipped — the zero-content JSON check still applies on a non-final seat.
           if (!isLastModel) {
             const contentType = result.headers?.get?.("content-type") || "";
             if (contentType.includes("application/json")) {
@@ -629,9 +634,13 @@ export async function handleComboChat({
       }
 
       // For transient errors (503/502/504), wait for cooldown before falling through
-      // so a briefly-overloaded provider gets a chance to recover rather than being
-      // skipped immediately (fixes: combo falls through on transient 503)
-      if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
+      // ONLY when the next candidate is on the same provider (giving that briefly-overloaded
+      // provider a chance to recover). When rotating to a different provider or when no
+      // next candidate exists, fail over immediately without sleeping up to 5s.
+      const nextAttempt = attempts[i + 1];
+      const nextProvider = nextAttempt ? parseModel(nextAttempt.model).provider : null;
+      const sameProviderNext = nextProvider !== null && nextProvider === provider;
+      if (sameProviderNext && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         await new Promise(r => setTimeout(r, cooldownMs));

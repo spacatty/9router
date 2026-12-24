@@ -67,6 +67,7 @@ export {
 // Request details
 export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,
+  isObservabilityEnabledSync,
 } from "./repos/requestDetailsRepo.js";
 
 // Request log (all requests incl. errors/retries)
@@ -179,6 +180,31 @@ export async function importDb(payload) {
       db.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('pricing', ?, ?)`, [provider, stringifyJson(models || {})]);
     }
   });
+
+  const [
+    { invalidateSettingsCache },
+    { invalidateApiKeysCache },
+    { invalidateCombosCache },
+    { invalidateNodesCache },
+    { invalidateProxyPoolsCache },
+    { invalidatePricingCache },
+    { invalidateObservabilityConfigCache },
+  ] = await Promise.all([
+    import("./repos/settingsRepo.js"),
+    import("./repos/apiKeysRepo.js"),
+    import("./repos/combosRepo.js"),
+    import("./repos/nodesRepo.js"),
+    import("./repos/proxyPoolsRepo.js"),
+    import("./repos/pricingRepo.js"),
+    import("./repos/requestDetailsRepo.js"),
+  ]);
+  invalidateSettingsCache(db);
+  invalidateApiKeysCache(db);
+  invalidateCombosCache(db);
+  invalidateNodesCache(db);
+  invalidateProxyPoolsCache(db);
+  invalidatePricingCache(db);
+  invalidateObservabilityConfigCache(db);
 
   return await exportDb();
 }

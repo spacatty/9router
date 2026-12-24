@@ -2,6 +2,26 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
+const CACHE_TTL_MS = 5000;
+const nodesCacheByDb = new WeakMap();
+
+export function invalidateNodesCache(db) {
+  if (db) nodesCacheByDb.delete(db);
+}
+
+function loadNodesCached(db) {
+  const now = Date.now();
+  const cached = nodesCacheByDb.get(db);
+  if (cached && cached.expiresAt > now) return cached;
+
+  const list = db.all(`SELECT * FROM providerNodes`).map(rowToNode);
+  const byId = new Map();
+  for (const node of list) byId.set(node.id, node);
+  const state = { list, byId, expiresAt: now + CACHE_TTL_MS };
+  nodesCacheByDb.set(db, state);
+  return state;
+}
+
 function rowToNode(row) {
   if (!row) return null;
   const extra = parseJson(row.data, {});
@@ -40,16 +60,15 @@ function upsert(db, n) {
 
 export async function getProviderNodes(filter = {}) {
   const db = await getAdapter();
-  const where = [];
-  const params = [];
-  if (filter.type) { where.push("type = ?"); params.push(filter.type); }
-  const sql = `SELECT * FROM providerNodes${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`;
-  return db.all(sql, params).map(rowToNode);
+  const { list } = loadNodesCached(db);
+  const filtered = filter.type ? list.filter((n) => n.type === filter.type) : list;
+  return filtered.map((n) => structuredClone(n));
 }
 
 export async function getProviderNodeById(id) {
   const db = await getAdapter();
-  return rowToNode(db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id]));
+  const node = loadNodesCached(db).byId.get(id);
+  return node ? structuredClone(node) : null;
 }
 
 export async function createProviderNode(data) {
@@ -66,6 +85,7 @@ export async function createProviderNode(data) {
     updatedAt: now,
   };
   upsert(db, node);
+  invalidateNodesCache(db);
   return node;
 }
 
@@ -79,6 +99,7 @@ export async function updateProviderNode(id, data) {
     upsert(db, merged);
     result = merged;
   });
+  invalidateNodesCache(db);
   return result;
 }
 
@@ -92,5 +113,6 @@ export async function deleteProviderNode(id) {
     db.run(`DELETE FROM providerNodes WHERE id = ?`, [id]);
     db.run(`DELETE FROM kv WHERE scope = 'customModels' AND key LIKE ?`, [`${id}|%`]);
   });
+  invalidateNodesCache(db);
   return removed;
 }

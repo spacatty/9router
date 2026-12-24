@@ -87,10 +87,12 @@ export const MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS = envMs(
   FETCH_CONNECT_TIMEOUT_MS
 );
 
-// Keep-alive socket TTL. Cap it below upstream/edge idle windows (Cloudflare, AWS Global
-// Accelerator / NVIDIA NIM) that drop idle sockets without a TCP RST. keepAliveMaxTimeout is
-// clamped to the same value so an upstream `Keep-Alive` header cannot extend it to 600s.
-export const DEFAULT_KEEPALIVE_TIMEOUT_MS = 4 * 1000;
+// Keep-alive socket TTL. 30s reuses warm TCP/TLS connections across interactive
+// multi-turn conversations while staying below upstream/edge idle windows (60-90s).
+// Dead keep-alive sockets are protected by transport-level fresh-socket replay
+// (`isFreshSocketReplayEnabled()` in proxyFetch.js). keepAliveMaxTimeout is clamped
+// to the same value so an upstream `Keep-Alive` header cannot extend it to 600s.
+export const DEFAULT_KEEPALIVE_TIMEOUT_MS = 30 * 1000;
 export const FRESH_RETRY_KEEPALIVE_TIMEOUT_MS = 1;
 export const FETCH_KEEPALIVE_TIMEOUT_MS = envMs("FETCH_KEEPALIVE_TIMEOUT_MS", DEFAULT_KEEPALIVE_TIMEOUT_MS);
 

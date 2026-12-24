@@ -2,6 +2,27 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
+const CACHE_TTL_MS = 5000;
+const poolsCacheByDb = new WeakMap();
+
+export function invalidateProxyPoolsCache(db) {
+  if (db) poolsCacheByDb.delete(db);
+}
+
+function loadPoolsCached(db) {
+  const now = Date.now();
+  const cached = poolsCacheByDb.get(db);
+  if (cached && cached.expiresAt > now) return cached;
+
+  const list = db.all(`SELECT * FROM proxyPools`).map(rowToPool);
+  list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
+  const byId = new Map();
+  for (const pool of list) byId.set(pool.id, pool);
+  const state = { list, byId, expiresAt: now + CACHE_TTL_MS };
+  poolsCacheByDb.set(db, state);
+  return state;
+}
+
 function rowToPool(row) {
   if (!row) return null;
   const extra = parseJson(row.data, {});
@@ -41,19 +62,19 @@ function upsert(db, p) {
 
 export async function getProxyPools(filter = {}) {
   const db = await getAdapter();
-  const where = [];
-  const params = [];
-  if (filter.isActive !== undefined) { where.push("isActive = ?"); params.push(filter.isActive ? 1 : 0); }
-  if (filter.testStatus) { where.push("testStatus = ?"); params.push(filter.testStatus); }
-  const sql = `SELECT * FROM proxyPools${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`;
-  const list = db.all(sql, params).map(rowToPool);
-  list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
-  return list;
+  const { list } = loadPoolsCached(db);
+  const filtered = list.filter((p) => {
+    if (filter.isActive !== undefined && p.isActive !== Boolean(filter.isActive)) return false;
+    if (filter.testStatus && p.testStatus !== filter.testStatus) return false;
+    return true;
+  });
+  return filtered.map((p) => structuredClone(p));
 }
 
 export async function getProxyPoolById(id) {
   const db = await getAdapter();
-  return rowToPool(db.get(`SELECT * FROM proxyPools WHERE id = ?`, [id]));
+  const pool = loadPoolsCached(db).byId.get(id);
+  return pool ? structuredClone(pool) : null;
 }
 
 export async function createProxyPool(data) {
@@ -74,6 +95,7 @@ export async function createProxyPool(data) {
     updatedAt: now,
   };
   upsert(db, pool);
+  invalidateProxyPoolsCache(db);
   return pool;
 }
 
@@ -87,6 +109,7 @@ export async function updateProxyPool(id, data) {
     upsert(db, merged);
     result = merged;
   });
+  invalidateProxyPoolsCache(db);
   return result;
 }
 
@@ -99,5 +122,6 @@ export async function deleteProxyPool(id) {
     removed = rowToPool(row);
     db.run(`DELETE FROM proxyPools WHERE id = ?`, [id]);
   });
+  invalidateProxyPoolsCache(db);
   return removed;
 }

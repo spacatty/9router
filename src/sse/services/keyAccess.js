@@ -101,10 +101,15 @@ export async function checkKeyLimits(record, now = new Date()) {
  * every enforce* gate returns first. Keys are only authenticated elsewhere
  * (middleware / requireApiKey); this decides what an identified key may call.
  */
-export async function getKeyAccessContext(request) {
-  const apiKey = extractClientApiKey(request);
-  if (!apiKey) return null;
-  const record = await getApiKeyByKey(apiKey);
+export async function getKeyAccessContext(request, preloadedRecord = undefined) {
+  let record;
+  if (preloadedRecord !== undefined) {
+    record = preloadedRecord;
+  } else {
+    const apiKey = extractClientApiKey(request);
+    if (!apiKey) return null;
+    record = await getApiKeyByKey(apiKey);
+  }
   if (!record) return null;
   const denied = await checkKeyLimits(record);
   const restricted = !!record.access?.restricted;

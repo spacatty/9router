@@ -3,6 +3,6 @@ export {
   statsEmitter, trackPendingRequest, getActiveRequests,
   saveRequestUsage, getUsageHistory, getUsageStats, getKeyUsage, getChartData,
   appendRequestLog, getRecentLogs,
-  saveRequestDetail, getRequestDetails, getRequestDetailById,
+  saveRequestDetail, getRequestDetails, getRequestDetailById, isObservabilityEnabledSync,
   saveRequestLog, queryRequestLogs, getRequestLogById,
 } from "@/lib/db/index.js";

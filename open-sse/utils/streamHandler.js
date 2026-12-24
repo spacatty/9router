@@ -203,20 +203,31 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
   let totalBytes = 0;
   let lastChunkAt = Date.now();
   let abortMessage = "upstream connection lost";
+  let stopped = false;
   const t0 = Date.now();
   const tag = "STREAM";
   const clearStall = () => {
+    stopped = true;
     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
   };
-  const armStall = () => {
-    clearStall();
+  // Single self-rescheduling stall watchdog: checks elapsed time since lastChunkAt
+  // instead of tearing down and creating a timer on every incoming TCP chunk.
+  const scheduleStallCheck = (delayMs) => {
+    if (stopped) return;
     stallTimer = setTimeout(() => {
       stallTimer = null;
+      if (stopped) return;
+      const elapsed = Date.now() - lastChunkAt;
+      const remaining = stallTimeoutMs - elapsed;
+      if (remaining > 0) {
+        scheduleStallCheck(remaining);
+        return;
+      }
       abortMessage = "stream stall timeout";
-      dbg(tag, `STALL TIMEOUT ${stallTimeoutMs}ms | chunks=${chunkCount} | bytes=${totalBytes} | sinceLast=${Date.now() - lastChunkAt}ms`);
+      dbg(tag, `STALL TIMEOUT ${stallTimeoutMs}ms | chunks=${chunkCount} | bytes=${totalBytes} | sinceLast=${elapsed}ms`);
       streamController.handleError?.(new Error("stream stall timeout"));
       streamController.abort?.();
-    }, stallTimeoutMs);
+    }, delayMs);
   };
 
   // Wrap controller so every termination path clears the stall timer.
@@ -232,7 +243,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
     abort: () => { clearStall(); streamController.abort(); }
   };
 
-  armStall();
+  scheduleStallCheck(stallTimeoutMs);
   dbg(tag, `pipe start | stallTimeout=${stallTimeoutMs}ms`);
 
   const upstreamTap = new TransformStream({
@@ -247,7 +258,6 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
       if (isDebugEnabled && (chunkCount <= 5 || chunkCount % 20 === 0 || gap > 5000)) {
         dbg(tag, `chunk #${chunkCount} | size=${sz}B | gap=${gap}ms | total=${totalBytes}B`);
       }
-      armStall();
       controller.enqueue(chunk);
     },
     flush() { dbg(tag, `upstream EOF | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); }

@@ -284,9 +284,11 @@ export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null) {
 
     try {
       const result = await refreshFn();
+      if (isUnrecoverableRefreshError(result)) return result;
       if (result) return result;
     } catch (error) {
       log?.warn?.("TOKEN_REFRESH", `Attempt ${attempt + 1}/${maxRetries} failed: ${error.message}`);
+      if (isUnrecoverableRefreshError(error)) return null;
     }
   }
 

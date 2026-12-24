@@ -16,8 +16,24 @@ const BILLING_PREFIX = "x-anthropic-billing-header:";
 const FINGERPRINT_SALT = "59cf53e54c78";
 const FINGERPRINT_POSITIONS = [4, 7, 20];
 const CCH_SEED = 0x4D659218E32A3268n;
+const CCH_SEED_HI = 0x4D659218;
+const CCH_SEED_LO = 0xE32A3268;
 const CCH_LENGTH = 5;
 const CCH_PLACEHOLDER = "00000";
+
+// Pre-serialized JSON bodies cached by signClaudeBody() so BaseExecutor.execute()
+// avoids running a second full-body JSON.stringify() on multi-MB Claude payloads.
+const preSerializedBodies = new WeakMap();
+
+export function takePreSerializedBody(body) {
+  if (!body || typeof body !== "object") return null;
+  const cached = preSerializedBodies.get(body);
+  if (cached !== undefined) {
+    preSerializedBodies.delete(body);
+    return cached;
+  }
+  return null;
+}
 
 // Account identity lookup: the real account uuid is read once per connection
 // from Anthropic's OAuth profile endpoint and reused until it goes stale.
@@ -37,81 +53,192 @@ const CLAUDE_REQUEST_HEADER_NAMES = [
   "x-claude-code-parent-agent-id",
 ];
 
-const MASK64 = (1n << 64n) - 1n;
-const PRIME64_1 = 0x9E3779B185EBCA87n;
-const PRIME64_2 = 0xC2B2AE3D27D4EB4Fn;
-const PRIME64_3 = 0x165667B19E3779F9n;
-const PRIME64_4 = 0x85EBCA77C2B2AE63n;
-const PRIME64_5 = 0x27D4EB2F165667C5n;
+const PRIME64_1_HI = 0x9E3779B1;
+const PRIME64_1_LO = 0x85EBCA87;
+const PRIME64_2_HI = 0xC2B2AE3D;
+const PRIME64_2_LO = 0x27D4EB4F;
+const PRIME64_3_HI = 0x165667B1;
+const PRIME64_3_LO = 0x9E3779F9;
+const PRIME64_4_HI = 0x85EBCA77;
+const PRIME64_4_LO = 0xC2B2AE63;
+const PRIME64_5_HI = 0x27D4EB2F;
+const PRIME64_5_LO = 0x165667C5;
 
-function rotl64(value, bits) {
-  return ((value << bits) | (value >> (64n - bits))) & MASK64;
+// Scratch output for synchronous 64-bit integer arithmetic (zero BigInt/object heap allocations).
+let _mulLo = 0;
+let _mulHi = 0;
+
+function mul64(aLo, aHi, bLo, bHi) {
+  const a0 = aLo & 0xFFFF;
+  const a1 = aLo >>> 16;
+  const b0 = bLo & 0xFFFF;
+  const b1 = bLo >>> 16;
+  const p00 = Math.imul(a0, b0) >>> 0;
+  const p01 = Math.imul(a0, b1) >>> 0;
+  const p10 = Math.imul(a1, b0) >>> 0;
+  const p11 = Math.imul(a1, b1) >>> 0;
+  const mid = (p00 >>> 16) + (p01 & 0xFFFF) + (p10 & 0xFFFF);
+  _mulLo = ((p00 & 0xFFFF) | ((mid & 0xFFFF) << 16)) >>> 0;
+  _mulHi = (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16) + Math.imul(aLo, bHi) + Math.imul(aHi, bLo)) >>> 0;
 }
 
-function round64(accumulator, input) {
-  return (rotl64((accumulator + input * PRIME64_2) & MASK64, 31n) * PRIME64_1) & MASK64;
+function round64Parts(accLo, accHi, inLo, inHi) {
+  mul64(inLo, inHi, PRIME64_2_LO, PRIME64_2_HI);
+  const sumLo = (accLo + _mulLo) >>> 0;
+  const sumHi = (accHi + _mulHi + (sumLo < accLo ? 1 : 0)) >>> 0;
+  const rotLo = ((sumLo << 31) | (sumHi >>> 1)) >>> 0;
+  const rotHi = ((sumHi << 31) | (sumLo >>> 1)) >>> 0;
+  mul64(rotLo, rotHi, PRIME64_1_LO, PRIME64_1_HI);
 }
 
-function mergeRound64(accumulator, value) {
-  return ((accumulator ^ round64(0n, value)) * PRIME64_1 + PRIME64_4) & MASK64;
+function mergeRound64Parts(accLo, accHi, valLo, valHi) {
+  round64Parts(0, 0, valLo, valHi);
+  const xLo = (accLo ^ _mulLo) >>> 0;
+  const xHi = (accHi ^ _mulHi) >>> 0;
+  mul64(xLo, xHi, PRIME64_1_LO, PRIME64_1_HI);
+  const lo = (_mulLo + PRIME64_4_LO) >>> 0;
+  _mulHi = (_mulHi + PRIME64_4_HI + (lo < _mulLo ? 1 : 0)) >>> 0;
+  _mulLo = lo;
+}
+
+// Compute xxHash64 into (_mulLo, _mulHi) using pure 32-bit unsigned integer math.
+function xxHash64IntoScratch(buffer, seedLo, seedHi) {
+  const length = buffer.length;
+  let offset = 0;
+  let hLo;
+  let hHi;
+
+  if (length >= 32) {
+    const tLo = (seedLo + PRIME64_1_LO) >>> 0;
+    const tHi = (seedHi + PRIME64_1_HI + (tLo < seedLo ? 1 : 0)) >>> 0;
+    let v1Lo = (tLo + PRIME64_2_LO) >>> 0;
+    let v1Hi = (tHi + PRIME64_2_HI + (v1Lo < tLo ? 1 : 0)) >>> 0;
+    let v2Lo = (seedLo + PRIME64_2_LO) >>> 0;
+    let v2Hi = (seedHi + PRIME64_2_HI + (v2Lo < seedLo ? 1 : 0)) >>> 0;
+    let v3Lo = seedLo;
+    let v3Hi = seedHi;
+    let v4Lo = (seedLo - PRIME64_1_LO) >>> 0;
+    let v4Hi = (seedHi - PRIME64_1_HI - (seedLo < PRIME64_1_LO ? 1 : 0)) >>> 0;
+    const limit = length - 32;
+
+    while (offset <= limit) {
+      let inLo = (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+      let inHi = (buffer[offset + 4] | (buffer[offset + 5] << 8) | (buffer[offset + 6] << 16) | (buffer[offset + 7] << 24)) >>> 0;
+      round64Parts(v1Lo, v1Hi, inLo, inHi);
+      v1Lo = _mulLo; v1Hi = _mulHi;
+      offset += 8;
+
+      inLo = (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+      inHi = (buffer[offset + 4] | (buffer[offset + 5] << 8) | (buffer[offset + 6] << 16) | (buffer[offset + 7] << 24)) >>> 0;
+      round64Parts(v2Lo, v2Hi, inLo, inHi);
+      v2Lo = _mulLo; v2Hi = _mulHi;
+      offset += 8;
+
+      inLo = (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+      inHi = (buffer[offset + 4] | (buffer[offset + 5] << 8) | (buffer[offset + 6] << 16) | (buffer[offset + 7] << 24)) >>> 0;
+      round64Parts(v3Lo, v3Hi, inLo, inHi);
+      v3Lo = _mulLo; v3Hi = _mulHi;
+      offset += 8;
+
+      inLo = (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+      inHi = (buffer[offset + 4] | (buffer[offset + 5] << 8) | (buffer[offset + 6] << 16) | (buffer[offset + 7] << 24)) >>> 0;
+      round64Parts(v4Lo, v4Hi, inLo, inHi);
+      v4Lo = _mulLo; v4Hi = _mulHi;
+      offset += 8;
+    }
+
+    const r1Lo = ((v1Lo << 1) | (v1Hi >>> 31)) >>> 0;
+    const r1Hi = ((v1Hi << 1) | (v1Lo >>> 31)) >>> 0;
+    const r2Lo = ((v2Lo << 7) | (v2Hi >>> 25)) >>> 0;
+    const r2Hi = ((v2Hi << 7) | (v2Lo >>> 25)) >>> 0;
+    const r3Lo = ((v3Lo << 12) | (v3Hi >>> 20)) >>> 0;
+    const r3Hi = ((v3Hi << 12) | (v3Lo >>> 20)) >>> 0;
+    const r4Lo = ((v4Lo << 18) | (v4Hi >>> 14)) >>> 0;
+    const r4Hi = ((v4Hi << 18) | (v4Lo >>> 14)) >>> 0;
+
+    hLo = (r1Lo + r2Lo) >>> 0;
+    hHi = (r1Hi + r2Hi + (hLo < r1Lo ? 1 : 0)) >>> 0;
+    let prevLo = hLo;
+    hLo = (hLo + r3Lo) >>> 0;
+    hHi = (hHi + r3Hi + (hLo < prevLo ? 1 : 0)) >>> 0;
+    prevLo = hLo;
+    hLo = (hLo + r4Lo) >>> 0;
+    hHi = (hHi + r4Hi + (hLo < prevLo ? 1 : 0)) >>> 0;
+
+    mergeRound64Parts(hLo, hHi, v1Lo, v1Hi); hLo = _mulLo; hHi = _mulHi;
+    mergeRound64Parts(hLo, hHi, v2Lo, v2Hi); hLo = _mulLo; hHi = _mulHi;
+    mergeRound64Parts(hLo, hHi, v3Lo, v3Hi); hLo = _mulLo; hHi = _mulHi;
+    mergeRound64Parts(hLo, hHi, v4Lo, v4Hi); hLo = _mulLo; hHi = _mulHi;
+  } else {
+    hLo = (seedLo + PRIME64_5_LO) >>> 0;
+    hHi = (seedHi + PRIME64_5_HI + (hLo < seedLo ? 1 : 0)) >>> 0;
+  }
+
+  const lenLo = length >>> 0;
+  const lenHi = Math.floor(length / 4294967296) >>> 0;
+  const prevLenLo = hLo;
+  hLo = (hLo + lenLo) >>> 0;
+  hHi = (hHi + lenHi + (hLo < prevLenLo ? 1 : 0)) >>> 0;
+
+  while (offset + 8 <= length) {
+    const inLo = (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+    const inHi = (buffer[offset + 4] | (buffer[offset + 5] << 8) | (buffer[offset + 6] << 16) | (buffer[offset + 7] << 24)) >>> 0;
+    round64Parts(0, 0, inLo, inHi);
+    const xLo = (hLo ^ _mulLo) >>> 0;
+    const xHi = (hHi ^ _mulHi) >>> 0;
+    const rotLo = ((xLo << 27) | (xHi >>> 5)) >>> 0;
+    const rotHi = ((xHi << 27) | (xLo >>> 5)) >>> 0;
+    mul64(rotLo, rotHi, PRIME64_1_LO, PRIME64_1_HI);
+    hLo = (_mulLo + PRIME64_4_LO) >>> 0;
+    hHi = (_mulHi + PRIME64_4_HI + (hLo < _mulLo ? 1 : 0)) >>> 0;
+    offset += 8;
+  }
+
+  if (offset + 4 <= length) {
+    const inLo = (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
+    mul64(inLo, 0, PRIME64_1_LO, PRIME64_1_HI);
+    const xLo = (hLo ^ _mulLo) >>> 0;
+    const xHi = (hHi ^ _mulHi) >>> 0;
+    const rotLo = ((xLo << 23) | (xHi >>> 9)) >>> 0;
+    const rotHi = ((xHi << 23) | (xLo >>> 9)) >>> 0;
+    mul64(rotLo, rotHi, PRIME64_2_LO, PRIME64_2_HI);
+    hLo = (_mulLo + PRIME64_3_LO) >>> 0;
+    hHi = (_mulHi + PRIME64_3_HI + (hLo < _mulLo ? 1 : 0)) >>> 0;
+    offset += 4;
+  }
+
+  while (offset < length) {
+    mul64(buffer[offset], 0, PRIME64_5_LO, PRIME64_5_HI);
+    const xLo = (hLo ^ _mulLo) >>> 0;
+    const xHi = (hHi ^ _mulHi) >>> 0;
+    const rotLo = ((xLo << 11) | (xHi >>> 21)) >>> 0;
+    const rotHi = ((xHi << 11) | (xLo >>> 21)) >>> 0;
+    mul64(rotLo, rotHi, PRIME64_1_LO, PRIME64_1_HI);
+    hLo = _mulLo;
+    hHi = _mulHi;
+    offset += 1;
+  }
+
+  hLo = (hLo ^ (hHi >>> 1)) >>> 0;
+  mul64(hLo, hHi, PRIME64_2_LO, PRIME64_2_HI);
+  hLo = _mulLo; hHi = _mulHi;
+  hLo = (hLo ^ ((hLo >>> 29) | (hHi << 3))) >>> 0;
+  hHi = (hHi ^ (hHi >>> 29)) >>> 0;
+  mul64(hLo, hHi, PRIME64_3_LO, PRIME64_3_HI);
+  hLo = _mulLo; hHi = _mulHi;
+  hLo = (hLo ^ hHi) >>> 0;
+
+  _mulLo = hLo;
+  _mulHi = hHi;
 }
 
 // xxHash64 over raw bytes. Pure JS so the fingerprint does not add a native
 // dependency to the server package.
 export function xxHash64(buffer, seed = 0n) {
-  const length = buffer.length;
-  let offset = 0;
-  let hash;
-
-  if (length >= 32) {
-    let v1 = (seed + PRIME64_1 + PRIME64_2) & MASK64;
-    let v2 = (seed + PRIME64_2) & MASK64;
-    let v3 = seed & MASK64;
-    let v4 = (seed - PRIME64_1) & MASK64;
-    const limit = length - 32;
-
-    while (offset <= limit) {
-      v1 = round64(v1, buffer.readBigUInt64LE(offset)); offset += 8;
-      v2 = round64(v2, buffer.readBigUInt64LE(offset)); offset += 8;
-      v3 = round64(v3, buffer.readBigUInt64LE(offset)); offset += 8;
-      v4 = round64(v4, buffer.readBigUInt64LE(offset)); offset += 8;
-    }
-
-    hash = (rotl64(v1, 1n) + rotl64(v2, 7n) + rotl64(v3, 12n) + rotl64(v4, 18n)) & MASK64;
-    hash = mergeRound64(hash, v1);
-    hash = mergeRound64(hash, v2);
-    hash = mergeRound64(hash, v3);
-    hash = mergeRound64(hash, v4);
-  } else {
-    hash = (seed + PRIME64_5) & MASK64;
-  }
-
-  hash = (hash + BigInt(length)) & MASK64;
-
-  while (offset + 8 <= length) {
-    hash ^= round64(0n, buffer.readBigUInt64LE(offset));
-    hash = (rotl64(hash, 27n) * PRIME64_1 + PRIME64_4) & MASK64;
-    offset += 8;
-  }
-
-  if (offset + 4 <= length) {
-    hash ^= (BigInt(buffer.readUInt32LE(offset)) * PRIME64_1) & MASK64;
-    hash = (rotl64(hash, 23n) * PRIME64_2 + PRIME64_3) & MASK64;
-    offset += 4;
-  }
-
-  while (offset < length) {
-    hash ^= (BigInt(buffer[offset]) * PRIME64_5) & MASK64;
-    hash = (rotl64(hash, 11n) * PRIME64_1) & MASK64;
-    offset += 1;
-  }
-
-  hash ^= hash >> 33n;
-  hash = (hash * PRIME64_2) & MASK64;
-  hash ^= hash >> 29n;
-  hash = (hash * PRIME64_3) & MASK64;
-  hash ^= hash >> 32n;
-  return hash & MASK64;
+  const seedLo = Number(seed & 0xFFFFFFFFn);
+  const seedHi = Number((seed >> 32n) & 0xFFFFFFFFn);
+  xxHash64IntoScratch(buffer, seedLo, seedHi);
+  return (BigInt(_mulHi) << 32n) | BigInt(_mulLo);
 }
 
 function headerValue(headers, name) {
@@ -194,11 +321,15 @@ export function computeBuildHash(messageText, version) {
 // The server hashes a view of the serialized body: model strings emptied and
 // numeric max_tokens members removed. This mirrors Claude Code's final-body CCH.
 export function computeCch(bodyString) {
-  const view = bodyString
-    .replace(/"model":"[^"]*"/g, '"model":""')
-    .replace(/"max_tokens":\d+,|,?"max_tokens":\d+/g, "");
-  const hash = xxHash64(Buffer.from(view, "utf8"), CCH_SEED);
-  return (hash & 0xFFFFFn).toString(16).padStart(CCH_LENGTH, "0");
+  let view = bodyString;
+  if (view.includes('"model":"')) {
+    view = view.replace(/"model":"[^"]*"/g, '"model":""');
+  }
+  if (view.includes('"max_tokens":')) {
+    view = view.replace(/"max_tokens":\d+,|,?"max_tokens":\d+/g, "");
+  }
+  xxHash64IntoScratch(Buffer.from(view, "utf8"), CCH_SEED_LO, CCH_SEED_HI);
+  return (_mulLo & 0xFFFFF).toString(16).padStart(CCH_LENGTH, "0");
 }
 
 // First-party Anthropic only. A custom gateway is not allowed to receive the
@@ -370,11 +501,11 @@ export function detectClaudeCodeRequest(headers = {}, body = {}) {
  * owns its own beta list; body-derived flags it cannot know about are still
  * added. Translated clients get the assembled profile.
  */
-export function applyClaudeFingerprintHeaders(headers, credentials, body) {
+export function applyClaudeFingerprintHeaders(headers, credentials, body, claudeDetection = null) {
   if (!headers) return;
   headers["X-Stainless-Arch"] = mapStainlessArch();
   headers["X-Stainless-Os"] = mapStainlessOs();
-  if (!detectClaudeCodeRequest(credentials?.rawHeaders || {}, body).confirmed) return;
+  if (!(claudeDetection || detectClaudeCodeRequest(credentials?.rawHeaders || {}, body)).confirmed) return;
   for (const name of CLAUDE_REQUEST_HEADER_NAMES) {
     const value = headerValue(credentials?.rawHeaders, name);
     if (value) setHeader(headers, name, value);
@@ -461,18 +592,20 @@ export function applyClaudeRequestHeaders(headers, provider, model, body, creden
     headers["Accept"] = "application/json";
     headers["Accept-Encoding"] = "gzip, deflate, br, zstd";
   }
+  const claudeDetection = detectClaudeCodeRequest(credentials?.rawHeaders || {}, body);
   headers["Anthropic-Beta"] = selectClaudeBeta(model, body, {
     oauth,
     clientBeta,
     rawHeaders: credentials?.rawHeaders,
     firstParty: provider === "claude",
+    claudeDetection,
   });
-  if (provider === "claude") applyClaudeFingerprintHeaders(headers, credentials, body);
+  if (provider === "claude") applyClaudeFingerprintHeaders(headers, credentials, body, claudeDetection);
 }
 
 export function selectClaudeBeta(model = "", body = null, options = {}) {
-  const { oauth = false, clientBeta = "", rawHeaders = null, firstParty = false } = options;
-  const confirmedNative = detectClaudeCodeRequest(rawHeaders || {}, body).confirmed;
+  const { oauth = false, clientBeta = "", rawHeaders = null, firstParty = false, claudeDetection = null } = options;
+  const confirmedNative = (claudeDetection || detectClaudeCodeRequest(rawHeaders || {}, body)).confirmed;
   const requested = splitBetaFlags(clientBeta);
   const flags = confirmedNative && requested.length > 0
     ? requested.filter((flag) => flag !== ANTHROPIC_BETA_REDACT_THINKING || !shouldDropRedactThinking(body))
@@ -713,8 +846,24 @@ export function signClaudeBody(body) {
 
   const result = { ...body };
   setBillingText(result, withPlaceholder);
-  const cch = computeCch(JSON.stringify(result));
-  setBillingText(result, withPlaceholder.replace(`cch=${CCH_PLACEHOLDER};`, `cch=${cch};`));
+  const serializedWithPlaceholder = JSON.stringify(result);
+  const cch = computeCch(serializedWithPlaceholder);
+  const finalBilling = withPlaceholder.replace(`cch=${CCH_PLACEHOLDER};`, `cch=${cch};`);
+  setBillingText(result, finalBilling);
+
+  // Cache the final JSON string by replacing the single JSON-encoded billing
+  // literal so BaseExecutor.execute() skips a redundant full-body JSON.stringify.
+  const encodedPlaceholder = JSON.stringify(withPlaceholder);
+  const firstIdx = serializedWithPlaceholder.indexOf(encodedPlaceholder);
+  if (firstIdx !== -1 && serializedWithPlaceholder.indexOf(encodedPlaceholder, firstIdx + 1) === -1) {
+    const encodedFinal = JSON.stringify(finalBilling);
+    preSerializedBodies.set(
+      result,
+      serializedWithPlaceholder.slice(0, firstIdx) +
+        encodedFinal +
+        serializedWithPlaceholder.slice(firstIdx + encodedPlaceholder.length)
+    );
+  }
   return result;
 }
 

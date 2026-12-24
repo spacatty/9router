@@ -30,28 +30,43 @@ export function handleBypassRequest(body, model, userAgent = "", ccFilterNaming 
     shouldBypass = true;
   }
 
-  // Pattern 2: Warmup
+  // Pattern 2 & 3: Warmup / Count (compute first message text once)
   if (!shouldBypass) {
     const firstText = getText(messages[0]?.content);
     if (firstText === "Warmup") {
       shouldBypass = true;
-    }
-  }
-
-  // Pattern 3: Count
-  if (!shouldBypass && messages.length === 1 && messages[0]?.role === "user") {
-    const firstText = getText(messages[0]?.content);
-    if (firstText === "count") {
+    } else if (messages.length === 1 && messages[0]?.role === "user" && firstText === "count") {
       shouldBypass = true;
     }
   }
 
-  // Pattern 4: Skip patterns
+  // Pattern 4: Skip patterns — scan per user message/text block with early exit
+  // instead of concatenating the entire conversation history on every turn.
   if (!shouldBypass && SKIP_PATTERNS?.length) {
-    const userMessages = messages.filter(m => m.role === "user");
-    const userText = userMessages.map(m => getText(m.content)).join(" ");
-    if (SKIP_PATTERNS.some(p => userText.includes(p))) {
-      shouldBypass = true;
+    outer: for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg?.role !== "user") continue;
+      const content = msg.content;
+      if (typeof content === "string") {
+        for (let p = 0; p < SKIP_PATTERNS.length; p++) {
+          if (content.includes(SKIP_PATTERNS[p])) {
+            shouldBypass = true;
+            break outer;
+          }
+        }
+      } else if (Array.isArray(content)) {
+        for (let j = 0; j < content.length; j++) {
+          const block = content[j];
+          if (block?.type === "text" && typeof block.text === "string") {
+            for (let p = 0; p < SKIP_PATTERNS.length; p++) {
+              if (block.text.includes(SKIP_PATTERNS[p])) {
+                shouldBypass = true;
+                break outer;
+              }
+            }
+          }
+        }
+      }
     }
   }
 

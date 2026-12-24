@@ -21,12 +21,12 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
     vi.doUnmock("undici");
   });
 
-  it("keeps the existing 4s default, clamps keepAliveMaxTimeout, and honors FETCH_KEEPALIVE_TIMEOUT_MS", async () => {
+  it("uses the 30s default, clamps keepAliveMaxTimeout, and honors FETCH_KEEPALIVE_TIMEOUT_MS", async () => {
     const { resolveKeepAliveTimeouts } = await import("../../open-sse/config/runtimeConfig.js");
 
     expect(resolveKeepAliveTimeouts()).toEqual({
-      keepAliveTimeout: 4_000,
-      keepAliveMaxTimeout: 4_000,
+      keepAliveTimeout: 30_000,
+      keepAliveMaxTimeout: 30_000,
     });
 
     process.env.FETCH_KEEPALIVE_TIMEOUT_MS = "1";
@@ -216,8 +216,8 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
     await mod.proxyAwareFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, { ...proxyOptions, forceFreshSocket: true });
 
     expect(created).toHaveLength(2);
-    expect(created[0].keepAliveTimeout).toBe(4_000);
-    expect(created[0].keepAliveMaxTimeout).toBe(4_000);
+    expect(created[0].keepAliveTimeout).toBe(30_000);
+    expect(created[0].keepAliveMaxTimeout).toBe(30_000);
     expect(created[1].keepAliveTimeout).toBe(1);
     expect(created[1].keepAliveMaxTimeout).toBe(1);
     expect(fetchMock.mock.calls[0][1].dispatcher).toBe(fetchMock.mock.calls[1][1].dispatcher);

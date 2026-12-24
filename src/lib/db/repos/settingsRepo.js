@@ -3,6 +3,12 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
 const DEFAULT_MITM_ROUTER_BASE = "http://localhost:20128";
 const DEFAULT_HEADROOM_URL = process.env.HEADROOM_URL || "http://localhost:8787";
+const CACHE_TTL_MS = 5000;
+const rawCache = new WeakMap();
+
+export function invalidateSettingsCache(db) {
+  if (db) rawCache.delete(db);
+}
 
 const DEFAULT_SETTINGS = {
   cloudEnabled: false,
@@ -73,8 +79,15 @@ const DEFAULT_SETTINGS = {
 
 async function readRaw() {
   const db = await getAdapter();
+  const now = Date.now();
+  const cached = rawCache.get(db);
+  if (cached && cached.expiresAt > now) {
+    return structuredClone(cached.raw);
+  }
   const row = db.get(`SELECT data FROM settings WHERE id = 1`);
-  return row ? parseJson(row.data, {}) : {};
+  const raw = row ? parseJson(row.data, {}) : {};
+  rawCache.set(db, { raw: structuredClone(raw), expiresAt: now + CACHE_TTL_MS });
+  return raw;
 }
 
 // Merge raw settings with defaults; backward-compat for missing keys
@@ -88,20 +101,35 @@ export function mergeWithDefaults(raw) {
         merged.outboundProxyUrl.trim()
       ) {
         merged[key] = true;
+      } else if (defVal && typeof defVal === "object") {
+        merged[key] = structuredClone(defVal);
       } else {
         merged[key] = defVal;
       }
+    } else if (merged[key] === defVal && defVal && typeof defVal === "object") {
+      merged[key] = structuredClone(defVal);
     }
   }
   if (merged.capacityAdapter && typeof merged.capacityAdapter === "object") {
+    const clonedAdapter = {};
     for (const capKey of Object.keys(merged.capacityAdapter)) {
       const entry = merged.capacityAdapter[capKey];
-      if (Array.isArray(entry?.models)) {
-        entry.models = entry.models.map((m) =>
-          m === "oc/mimo-v2.5-free" ? "oc/mimo-v2.6-flash-free" : m
-        );
+      if (entry && typeof entry === "object") {
+        clonedAdapter[capKey] = {
+          ...entry,
+          ...(Array.isArray(entry.models)
+            ? {
+                models: entry.models.map((m) =>
+                  m === "oc/mimo-v2.5-free" ? "oc/mimo-v2.6-flash-free" : m
+                ),
+              }
+            : {}),
+        };
+      } else {
+        clonedAdapter[capKey] = entry;
       }
     }
+    merged.capacityAdapter = clonedAdapter;
   }
   const config = merged.customPromptConfig;
   if (!Array.isArray(config?.presets)) {
@@ -144,6 +172,7 @@ export async function updateSettings(updates) {
       [stringifyJson(next)],
     );
   });
+  rawCache.set(db, { raw: structuredClone(next), expiresAt: Date.now() + CACHE_TTL_MS });
   return mergeWithDefaults(next);
 }
 

@@ -10,6 +10,8 @@ import {
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings } from "@/lib/localDb";
 import { getCombos } from "@/lib/db/index.js";
+import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
+import { isKeyExpired } from "@/shared/utils/keyLimits.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -63,7 +65,14 @@ export async function handleChat(request, clientRawRequest = null) {
     await finalizeRequestLog(requestLog, null, { error });
     throw error;
   }
-  await finalizeRequestLog(requestLog, response);
+  const isStreaming2xx = response?.ok && (response.headers?.get?.("content-type") || "").toLowerCase().includes("text/event-stream");
+  if (isStreaming2xx) {
+    // Avoid blocking streaming TTFT on a synchronous SQLite write; onStreamComplete
+    // persists the final row with usage/ttft/duration once the stream ends.
+    void finalizeRequestLog(requestLog, response);
+  } else {
+    await finalizeRequestLog(requestLog, response);
+  }
   return response;
 }
 
@@ -116,10 +125,21 @@ async function handleChatRequest(request, clientRawRequest = null, requestLog = 
 
   // Request summary is emitted as the unified "▶" line in chatCore (has fmt/thinking/account)
 
-  // Log API key (masked)
+  // Log API key (masked) and resolve key record once for requestLog, requireApiKey, and keyAccess
   const authHeader = request.headers.get("Authorization");
   const apiKey = extractApiKey(request);
-  if (requestLog) await requestLog.setApiKey(extractClientApiKey(request));
+  const clientApiKey = apiKey || extractClientApiKey(request);
+  let clientKeyRecord;
+  if (!clientApiKey) {
+    clientKeyRecord = null;
+  } else {
+    try {
+      clientKeyRecord = await getApiKeyByKey(clientApiKey);
+    } catch {
+      clientKeyRecord = undefined;
+    }
+  }
+  if (requestLog) await requestLog.setApiKey(clientApiKey, clientKeyRecord);
   if (authHeader && apiKey) {
     const masked = log.maskKey(apiKey);
     log.debug("AUTH", `API Key: ${masked}`);
@@ -134,7 +154,9 @@ async function handleChatRequest(request, clientRawRequest = null, requestLog = 
       log.warn("AUTH", "Missing API key (requireApiKey=true)");
       return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
     }
-    const valid = await isValidApiKey(apiKey);
+    const valid = apiKey === clientApiKey && clientKeyRecord !== undefined
+      ? Boolean(clientKeyRecord && clientKeyRecord.isActive === true && !isKeyExpired(clientKeyRecord))
+      : await isValidApiKey(apiKey);
     if (!valid) {
       log.warn("AUTH", "Invalid API key (requireApiKey=true)");
       return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
@@ -147,7 +169,7 @@ async function handleChatRequest(request, clientRawRequest = null, requestLog = 
   }
 
   // Both targets must be authorized before bypass, combo expansion or credential lookup.
-  const keyAccess = await getKeyAccessContext(request);
+  const keyAccess = await getKeyAccessContext(request, clientKeyRecord);
   const keyAccessDenied = await enforceKeyAccess(keyAccess, originalModel);
   if (keyAccessDenied) return keyAccessDenied;
 
@@ -179,6 +201,7 @@ async function handleChatRequest(request, clientRawRequest = null, requestLog = 
     return handleComboChat({
       body,
       models: soloAugmented,
+      requiredCapabilities,
       handleSingleModel: withCapacityAdapterStripping(
         (b, m) => handleSingleModelChat(b, m, context),
         adapterAdded
@@ -259,6 +282,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   log.info("CHAT", `Combo "${modelStr}" with ${models.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
   return handleComboChat({
     body, models, comboLookup, capabilityRank, deferUnsupported,
+    requiredCapabilities: required,
     handleSingleModel: withCapacityAdapterStripping(
       (b, m, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child),
       adapterAdded
@@ -305,7 +329,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let lastHeaders = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model,
+      settings: context.settings,
+    });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -336,8 +363,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       }
     }
 
-    // Use shared chatCore
-    const chatSettings = await getSettings();
+    // Use shared chatCore (reuse settings already loaded in handleChatRequest)
+    const chatSettings = context.settings || await getSettings();
     const { active, presets } = chatSettings.customPromptConfig || {};
     const promptPreset = chatSettings.customPromptEnabled && presets?.find(p => p.name === active);
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
@@ -352,6 +379,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
+      skipBypassCheck: true,
       ccFilterNaming: !!chatSettings.ccFilterNaming,
       rtkEnabled: !!chatSettings.rtkEnabled,
       headroomEnabled: !!chatSettings.headroomEnabled,

@@ -15,8 +15,9 @@ const RATE_LIMIT_RECOVERY = {
   claude: recoverClaudeRateLimitLocks,
 };
 
-// Mutex to prevent race conditions during account selection
-let selectionMutex = Promise.resolve();
+// Per-provider mutex to prevent race conditions during account selection
+// without serializing concurrent requests across unrelated providers.
+const selectionMutexByProvider = new Map();
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
@@ -65,20 +66,21 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
   const preferredConnectionId = options?.preferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
   const requiredAuthType = options?.authType;
-  // Acquire mutex to prevent race conditions
-  const currentMutex = selectionMutex;
+  // Resolve alias to provider ID (e.g., "kc" -> "kilocode") before locking so
+  // aliases share a mutex while unrelated providers run concurrently.
+  const providerId = resolveProviderId(provider);
+  const mutexKey = providerId || "__default__";
+  const currentMutex = selectionMutexByProvider.get(mutexKey) || Promise.resolve();
   let resolveMutex;
-  selectionMutex = new Promise(resolve => { resolveMutex = resolve; });
+  const nextMutex = new Promise(resolve => { resolveMutex = resolve; });
+  selectionMutexByProvider.set(mutexKey, nextMutex);
 
   try {
     await currentMutex;
 
-    // Resolve alias to provider ID (e.g., "kc" -> "kilocode")
-    const providerId = resolveProviderId(provider);
-
     // Inject a virtual connection for no-auth free providers (with optional proxy pool from settings)
     if (FREE_PROVIDERS[providerId]?.noAuth) {
-      const settings = await getSettings();
+      const settings = options?.settings || await getSettings();
       const override = (settings.providerStrategies || {})[providerId] || {};
       const strategy = override.rotateStrategy || "none";
       let pickedId = override.proxyPoolId || null;
@@ -184,7 +186,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       return null;
     }
 
-    const settings = await getSettings();
+    const settings = options?.settings || await getSettings();
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
     const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
@@ -278,6 +280,9 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     };
   } finally {
     if (resolveMutex) resolveMutex();
+    if (selectionMutexByProvider.get(mutexKey) === nextMutex) {
+      selectionMutexByProvider.delete(mutexKey);
+    }
   }
 }
 
